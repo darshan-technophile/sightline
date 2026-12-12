@@ -89,7 +89,7 @@ export default function App() {
   );
   const [roomCode, setRoomCode] = useState<string>(initialRoom || generateRoomCode());
   const [activeRoomId, setActiveRoomId] = useState<string>(initialRoom);
-  const [lanOnlyIce, setLanOnlyIce] = useState<boolean>(true);
+  const [lanOnlyIce, setLanOnlyIce] = useState<boolean>(false);
 
   const [transportMode, setTransportMode] = useState<DiscoveryTransportMode>('offline');
   const [networkLabel, setNetworkLabel] = useState<string>('Scanning local network');
@@ -157,6 +157,11 @@ export default function App() {
         setPeerPhases((prev) => ({ ...prev, [peerId]: phase }));
         if (phase === 'connected') {
           setSelectedPeerId((curr) => curr || peerId);
+          setBannerError('');
+        } else if (phase === 'failed') {
+          setBannerError(
+            'Peer link timed out before completing ICE handshake. If devices are on separate Wi-Fi bands or strict firewalls, ensure Strict LAN-Only ICE is unchecked and click Retry.'
+          );
         }
       },
       onRemoteStream: (peerId, stream) => {
@@ -823,6 +828,14 @@ export default function App() {
                                   <span className="min-h-[44px] inline-flex items-center px-2.5 text-xs font-bold text-[#FACC15] shrink-0">
                                     Linking...
                                   </span>
+                                ) : phase === 'failed' ? (
+                                  <button
+                                    type="button"
+                                    onClick={() => handleConnectPeer(peer)}
+                                    className="brutal-btn min-h-[44px] bg-[#DC2626] px-3.5 py-1.5 text-xs font-bold text-white shrink-0 cursor-pointer"
+                                  >
+                                    Retry
+                                  </button>
                                 ) : (
                                   <button
                                     type="button"

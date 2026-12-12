@@ -11,6 +11,7 @@ import type {
 const CHUNK_SIZE = 16384; // 16 KB: universally safe max message size across all WebRTC browsers
 const HIGH_WATER_MARK = 1024 * 1024; // 1 MB buffer ceiling
 const LOW_WATER_THRESHOLD = 262144; // 256 KB resume threshold
+const CONNECT_TIMEOUT_MS = 14_000;
 
 interface OutgoingQueueItem {
   id: string;
@@ -52,6 +53,9 @@ interface ManagedPeer {
   isManual: boolean;
   phase: PeerConnectionPhase;
   remoteStream: MediaStream | null;
+  pendingCandidates: RTCIceCandidateInit[];
+  signalQueue: Promise<void>;
+  connectTimer: number | null;
   statsTimer: number | null;
   prevBytesSent: number;
   prevBytesRecv: number;
@@ -73,7 +77,7 @@ export interface ManualPairingTokenPayload {
 export class WebRTCManager {
   private myPeerId: string;
   private myName: string;
-  private lanOnlyIce = true;
+  private lanOnlyIce = false;
   private callbacks: PeerConnectionCallbacks;
   private peers = new Map<string, ManagedPeer>();
   private localScreenStream: MediaStream | null = null;
@@ -96,16 +100,25 @@ export class WebRTCManager {
   getIceConfig(): RTCConfiguration {
     if (this.lanOnlyIce) {
       // Strictly local host / mDNS .local ICE candidates — zero external STUN servers touched
-      return { iceServers: [] };
+      return { iceServers: [], iceCandidatePoolSize: 2 };
     }
     return {
-      iceServers: [{ urls: 'stun:stun.l.google.com:19302' }],
+      iceServers: [
+        { urls: 'stun:stun.l.google.com:19302' },
+        { urls: 'stun:stun1.l.google.com:19302' },
+      ],
+      iceCandidatePoolSize: 4,
     };
   }
 
   connectToPeer(peerId: string, peerName: string): ManagedPeer {
     const existing = this.peers.get(peerId);
-    if (existing && existing.pc.connectionState !== 'closed' && existing.pc.connectionState !== 'failed') {
+    if (
+      existing &&
+      existing.pc.connectionState !== 'closed' &&
+      existing.pc.connectionState !== 'failed' &&
+      existing.phase !== 'failed'
+    ) {
       existing.peerName = peerName;
       return existing;
     }
@@ -129,6 +142,9 @@ export class WebRTCManager {
       isManual: false,
       phase: 'connecting',
       remoteStream: null,
+      pendingCandidates: [],
+      signalQueue: Promise.resolve(),
+      connectTimer: null,
       statsTimer: null,
       prevBytesSent: 0,
       prevBytesRecv: 0,
@@ -140,11 +156,10 @@ export class WebRTCManager {
     };
 
     this.peers.set(peerId, managed);
-    this.callbacks.onPhaseChange(peerId, 'connecting');
+    this.setPeerPhase(managed, 'connecting');
+    this.startConnectWatchdog(managed);
     this.wirePeerConnection(managed);
 
-    // Non-polite peer initiates data channels immediately; if polite peer initiates connect,
-    // creating channels is still safe with Perfect Negotiation.
     const control = pc.createDataChannel('control', { ordered: true });
     this.setupControlChannel(managed, control);
 
@@ -161,19 +176,34 @@ export class WebRTCManager {
     return managed;
   }
 
-  async handleSignal(fromPeerId: string, fromName: string, payload: SignalPayload) {
+  handleSignal(fromPeerId: string, fromName: string, payload: SignalPayload): Promise<void> {
     let managed = this.peers.get(fromPeerId);
     if (!managed) {
-      if (payload.hangup) return;
+      if (payload.hangup) return Promise.resolve();
       managed = this.createReceiverPeer(fromPeerId, fromName);
     }
 
-    const { pc } = managed;
-
     if (payload.hangup) {
       this.closePeer(fromPeerId);
-      return;
+      return Promise.resolve();
     }
+
+    // Serialize signaling per peer so early ICE candidates are never processed out-of-order
+    // before setRemoteDescription finishes.
+    const target = managed;
+    target.signalQueue = target.signalQueue
+      .then(() => this.processSignal(target, fromPeerId, payload))
+      .catch(() => {});
+    return target.signalQueue;
+  }
+
+  private async processSignal(
+    managed: ManagedPeer,
+    fromPeerId: string,
+    payload: SignalPayload
+  ) {
+    const { pc } = managed;
+    if (pc.signalingState === 'closed') return;
 
     try {
       if (payload.sdp) {
@@ -188,8 +218,11 @@ export class WebRTCManager {
         }
 
         await pc.setRemoteDescription(description);
+        await this.flushPendingCandidates(managed);
+
         if (description.type === 'offer') {
-          await pc.setLocalDescription();
+          const answer = await pc.createAnswer();
+          await pc.setLocalDescription(answer);
           if (pc.localDescription) {
             if (managed.isManual && managed.controlChannel?.readyState === 'open') {
               managed.controlChannel.send(
@@ -201,6 +234,10 @@ export class WebRTCManager {
           }
         }
       } else if (payload.candidate) {
+        if (!pc.remoteDescription) {
+          managed.pendingCandidates.push(payload.candidate);
+          return;
+        }
         try {
           await pc.addIceCandidate(payload.candidate);
         } catch (err) {
@@ -211,6 +248,18 @@ export class WebRTCManager {
       }
     } catch {
       // Ignore transient negotiation race errors
+    }
+  }
+
+  private async flushPendingCandidates(managed: ManagedPeer) {
+    if (!managed.pc.remoteDescription || managed.pendingCandidates.length === 0) return;
+    const queued = managed.pendingCandidates.splice(0, managed.pendingCandidates.length);
+    for (const candidate of queued) {
+      try {
+        await managed.pc.addIceCandidate(candidate);
+      } catch {
+        // Ignore stale candidates
+      }
     }
   }
 
@@ -230,6 +279,9 @@ export class WebRTCManager {
       isManual: false,
       phase: 'connecting',
       remoteStream: null,
+      pendingCandidates: [],
+      signalQueue: Promise.resolve(),
+      connectTimer: null,
       statsTimer: null,
       prevBytesSent: 0,
       prevBytesRecv: 0,
@@ -241,7 +293,8 @@ export class WebRTCManager {
     };
 
     this.peers.set(peerId, managed);
-    this.callbacks.onPhaseChange(peerId, 'connecting');
+    this.setPeerPhase(managed, 'connecting');
+    this.startConnectWatchdog(managed);
     this.wirePeerConnection(managed);
 
     if (this.localScreenStream) {
@@ -254,13 +307,80 @@ export class WebRTCManager {
     return managed;
   }
 
+  private setPeerPhase(managed: ManagedPeer, phase: PeerConnectionPhase) {
+    managed.phase = phase;
+    if (phase === 'connected') {
+      this.clearConnectWatchdog(managed);
+      this.startStatsLoop(managed);
+    } else if (phase === 'failed' || phase === 'disconnected') {
+      this.clearConnectWatchdog(managed);
+      this.stopStatsLoop(managed);
+    }
+    this.callbacks.onPhaseChange(managed.peerId, phase);
+  }
+
+  private startConnectWatchdog(managed: ManagedPeer) {
+    this.clearConnectWatchdog(managed);
+    managed.connectTimer = window.setTimeout(() => {
+      if (managed.phase === 'connecting' && managed.pc.connectionState !== 'connected') {
+        this.setPeerPhase(managed, 'failed');
+      }
+    }, CONNECT_TIMEOUT_MS);
+  }
+
+  private clearConnectWatchdog(managed: ManagedPeer) {
+    if (managed.connectTimer) {
+      window.clearTimeout(managed.connectTimer);
+      managed.connectTimer = null;
+    }
+  }
+
+  private syncPhaseFromStates(managed: ManagedPeer) {
+    const connState = managed.pc.connectionState;
+    const iceState = managed.pc.iceConnectionState;
+
+    if (
+      connState === 'connected' ||
+      iceState === 'connected' ||
+      iceState === 'completed' ||
+      managed.controlChannel?.readyState === 'open' ||
+      managed.fileChannel?.readyState === 'open'
+    ) {
+      if (managed.phase !== 'connected') {
+        this.setPeerPhase(managed, 'connected');
+      }
+      return;
+    }
+
+    if (connState === 'failed' || iceState === 'failed') {
+      if (managed.phase !== 'failed') {
+        this.setPeerPhase(managed, 'failed');
+      }
+      return;
+    }
+
+    if (connState === 'disconnected' || iceState === 'disconnected') {
+      if (managed.phase === 'connected') {
+        this.setPeerPhase(managed, 'reconnecting');
+      }
+      return;
+    }
+
+    if (connState === 'closed') {
+      this.setPeerPhase(managed, 'disconnected');
+    }
+  }
+
   private wirePeerConnection(managed: ManagedPeer) {
     const { pc, peerId } = managed;
 
     pc.onnegotiationneeded = async () => {
+      if (managed.makingOffer || pc.signalingState !== 'stable') return;
       try {
         managed.makingOffer = true;
-        await pc.setLocalDescription();
+        const offer = await pc.createOffer();
+        if (pc.signalingState !== 'stable') return;
+        await pc.setLocalDescription(offer);
         if (pc.localDescription) {
           this.callbacks.onSendSignal(peerId, { sdp: pc.localDescription });
         }
@@ -278,21 +398,11 @@ export class WebRTCManager {
     };
 
     pc.onconnectionstatechange = () => {
-      const state = pc.connectionState;
-      let phase: PeerConnectionPhase = 'connecting';
-      if (state === 'connected') phase = 'connected';
-      else if (state === 'disconnected') phase = 'reconnecting';
-      else if (state === 'failed') phase = 'failed';
-      else if (state === 'closed') phase = 'disconnected';
+      this.syncPhaseFromStates(managed);
+    };
 
-      managed.phase = phase;
-      this.callbacks.onPhaseChange(peerId, phase);
-
-      if (state === 'connected') {
-        this.startStatsLoop(managed);
-      } else if (state === 'closed' || state === 'failed') {
-        this.stopStatsLoop(managed);
-      }
+    pc.oniceconnectionstatechange = () => {
+      this.syncPhaseFromStates(managed);
     };
 
     pc.ondatachannel = (event) => {
@@ -328,6 +438,9 @@ export class WebRTCManager {
 
   private setupControlChannel(managed: ManagedPeer, channel: RTCDataChannel) {
     managed.controlChannel = channel;
+    channel.onopen = () => {
+      this.syncPhaseFromStates(managed);
+    };
     channel.onmessage = async (event) => {
       try {
         const msg = JSON.parse(event.data);
@@ -377,6 +490,10 @@ export class WebRTCManager {
     channel.binaryType = 'arraybuffer';
     channel.bufferedAmountLowThreshold = LOW_WATER_THRESHOLD;
 
+    channel.onopen = () => {
+      this.syncPhaseFromStates(managed);
+    };
+
     channel.onmessage = (event) => {
       if (typeof event.data === 'string') {
         try {
@@ -408,7 +525,6 @@ export class WebRTCManager {
               startedAt: managed.incomingCurrent.startedAt,
             });
 
-            // Handle 0-byte files immediately
             if (meta.size === 0) {
               this.finalizeIncomingFile(managed);
             }
@@ -617,7 +733,6 @@ export class WebRTCManager {
               resolve();
             };
             ch.addEventListener('bufferedamountlow', onLow);
-            // Safety timeout in case bufferedamountlow already fired
             window.setTimeout(() => {
               ch.removeEventListener('bufferedamountlow', onLow);
               resolve();
@@ -790,6 +905,9 @@ export class WebRTCManager {
       isManual: true,
       phase: 'connecting',
       remoteStream: null,
+      pendingCandidates: [],
+      signalQueue: Promise.resolve(),
+      connectTimer: null,
       statsTimer: null,
       prevBytesSent: 0,
       prevBytesRecv: 0,
@@ -853,6 +971,9 @@ export class WebRTCManager {
       isManual: true,
       phase: 'connecting',
       remoteStream: null,
+      pendingCandidates: [],
+      signalQueue: Promise.resolve(),
+      connectTimer: null,
       statsTimer: null,
       prevBytesSent: 0,
       prevBytesRecv: 0,
@@ -903,9 +1024,12 @@ export class WebRTCManager {
       if (!managed.controlChannel || managed.controlChannel.readyState !== 'open') {
         return;
       }
+      if (managed.makingOffer || pc.signalingState !== 'stable') return;
       try {
         managed.makingOffer = true;
-        await pc.setLocalDescription();
+        const offer = await pc.createOffer();
+        if (pc.signalingState !== 'stable') return;
+        await pc.setLocalDescription(offer);
         if (pc.localDescription) {
           managed.controlChannel.send(
             JSON.stringify({ type: 'rtc-signal', payload: { sdp: pc.localDescription } })
@@ -927,15 +1051,11 @@ export class WebRTCManager {
     };
 
     pc.onconnectionstatechange = () => {
-      const state = pc.connectionState;
-      let phase: PeerConnectionPhase = 'connecting';
-      if (state === 'connected') phase = 'connected';
-      else if (state === 'disconnected') phase = 'reconnecting';
-      else if (state === 'failed') phase = 'failed';
-      else if (state === 'closed') phase = 'disconnected';
-      managed.phase = phase;
-      this.callbacks.onPhaseChange(peerId, phase);
-      if (state === 'connected') this.startStatsLoop(managed);
+      this.syncPhaseFromStates(managed);
+    };
+
+    pc.oniceconnectionstatechange = () => {
+      this.syncPhaseFromStates(managed);
     };
 
     pc.ondatachannel = (event) => {
@@ -972,12 +1092,14 @@ export class WebRTCManager {
   private startStatsLoop(managed: ManagedPeer) {
     this.stopStatsLoop(managed);
     managed.statsTimer = window.setInterval(async () => {
-      if (managed.pc.connectionState !== 'connected') return;
+      if (managed.pc.connectionState !== 'connected' && managed.pc.iceConnectionState !== 'connected') {
+        return;
+      }
       try {
         const report = await managed.pc.getStats();
         let activePairId = '';
         const candidates = new Map<string, Record<string, unknown>>();
-        let stats: IcePathStats = {
+        const stats: IcePathStats = {
           candidateType: 'unknown',
           protocol: 'udp',
           rttMs: null,
@@ -1054,6 +1176,7 @@ export class WebRTCManager {
   closePeer(peerId: string) {
     const managed = this.peers.get(peerId);
     if (!managed) return;
+    this.clearConnectWatchdog(managed);
     this.stopStatsLoop(managed);
     try {
       managed.controlChannel?.close();
