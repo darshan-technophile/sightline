@@ -1,3 +1,4 @@
+import { MqttWsClient } from '@/src/lib/mqttWs';
 import type { DiscoveryTransportMode, PeerInfo, SignalPayload } from '@/src/types/p2p';
 
 interface DiscoveryCallbacks {
@@ -15,21 +16,61 @@ interface SelfIdentity {
   roomId: string;
 }
 
+const PUBLIC_MQTT_BROKERS = [
+  'wss://broker.emqx.io:8084/mqtt',
+  'wss://test.mosquitto.org:8081/mqtt',
+];
+
+function sanitizeSignalPayload(payload: SignalPayload): SignalPayload {
+  const clean: SignalPayload = {};
+  if (payload.sdp) {
+    clean.sdp = {
+      type: payload.sdp.type,
+      sdp: payload.sdp.sdp,
+    };
+  }
+  if (payload.candidate) {
+    clean.candidate = {
+      candidate: payload.candidate.candidate,
+      sdpMid: payload.candidate.sdpMid ?? null,
+      sdpMLineIndex: payload.candidate.sdpMLineIndex ?? null,
+      usernameFragment: payload.candidate.usernameFragment ?? null,
+    };
+  }
+  if (Array.isArray(payload.bundledCandidates)) {
+    clean.bundledCandidates = payload.bundledCandidates.map((c) => ({
+      candidate: c.candidate,
+      sdpMid: c.sdpMid ?? null,
+      sdpMLineIndex: c.sdpMLineIndex ?? null,
+      usernameFragment: c.usernameFragment ?? null,
+    }));
+  }
+  if (payload.requestRestart) clean.requestRestart = true;
+  if (payload.enableTurn) clean.enableTurn = true;
+  if (payload.hangup) clean.hangup = true;
+  return clean;
+}
+
 export class DiscoveryClient {
   private identity: SelfIdentity;
   private callbacks: DiscoveryCallbacks;
   private ws: WebSocket | null = null;
+  private mqtt: MqttWsClient | null = null;
   private mode: DiscoveryTransportMode = 'offline';
   private wsFailures = 0;
   private destroyed = false;
   private reconnectTimer: number | null = null;
   private heartbeatTimer: number | null = null;
   private pollTimer: number | null = null;
+  private relayPruneTimer: number | null = null;
   private bc: BroadcastChannel | null = null;
 
   private remotePeers: PeerInfo[] = [];
+  private relayPeers = new Map<string, PeerInfo & { lastSeen: number }>();
   private localTabPeers = new Map<string, PeerInfo & { lastSeen: number }>();
+  private networkKey = 'lan-shared';
   private networkLabel = 'Scanning local network';
+  private pendingSignals: Array<{ to: string; payload: SignalPayload; ts: number }> = [];
 
   constructor(identity: SelfIdentity, callbacks: DiscoveryCallbacks) {
     this.identity = identity;
@@ -43,13 +84,26 @@ export class DiscoveryClient {
   }
 
   updateIdentity(partial: Partial<SelfIdentity>) {
+    const prevRoom = this.identity.roomId;
     this.identity = { ...this.identity, ...partial };
+    if (prevRoom !== this.identity.roomId) {
+      this.relayPeers.clear();
+      this.remotePeers = [];
+      if (this.mqtt) {
+        this.mqtt.unsubscribeAll();
+        this.mqtt.subscribe(this.getRelayPresenceTopic());
+        this.mqtt.subscribe(this.getRelayInboxTopic(this.identity.peerId));
+      }
+      this.emitMergedPeers();
+    }
     this.announce();
     this.broadcastLocalTab('announce');
   }
 
-  sendSignal(to: string, payload: SignalPayload) {
-    // If peer is a same-browser tab, route directly over BroadcastChannel for zero-latency tab testing
+  sendSignal(to: string, rawPayload: SignalPayload) {
+    const payload = sanitizeSignalPayload(rawPayload);
+
+    // Same-browser tab direct delivery
     if (this.localTabPeers.has(to)) {
       this.bc?.postMessage({
         kind: 'signal',
@@ -71,18 +125,40 @@ export class DiscoveryClient {
       return;
     }
 
-    fetch('/api/signal', {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({
-        action: 'signal',
-        from: this.identity.peerId,
-        to,
-        payload,
-      }),
-    }).catch(() => {
-      // Ignore transient signaling errors
-    });
+    if (this.mode === 'relay-wss' && this.mqtt && this.mqtt.isConnected()) {
+      const ok = this.mqtt.publish(
+        this.getRelayInboxTopic(to),
+        JSON.stringify({
+          kind: 'signal',
+          from: this.identity.peerId,
+          to,
+          payload,
+        })
+      );
+      if (ok) return;
+    }
+
+    if (this.mode === 'http-poll') {
+      fetch('/api/signal', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          action: 'signal',
+          from: this.identity.peerId,
+          to,
+          payload,
+        }),
+      }).catch(() => {
+        // Ignore transient signaling errors
+      });
+      return;
+    }
+
+    // Buffer briefly if signaling transport is reconnecting
+    this.pendingSignals.push({ to, payload, ts: Date.now() });
+    if (this.pendingSignals.length > 60) {
+      this.pendingSignals.shift();
+    }
   }
 
   destroy() {
@@ -90,9 +166,21 @@ export class DiscoveryClient {
     if (this.reconnectTimer) window.clearTimeout(this.reconnectTimer);
     if (this.heartbeatTimer) window.clearInterval(this.heartbeatTimer);
     if (this.pollTimer) window.clearInterval(this.pollTimer);
+    if (this.relayPruneTimer) window.clearInterval(this.relayPruneTimer);
 
     this.bc?.postMessage({ kind: 'leave', peerId: this.identity.peerId });
     this.bc?.close();
+
+    if (this.mqtt) {
+      if (this.mqtt.isConnected()) {
+        this.mqtt.publish(
+          this.getRelayPresenceTopic(),
+          JSON.stringify({ kind: 'leave', peerId: this.identity.peerId })
+        );
+      }
+      this.mqtt.destroy();
+      this.mqtt = null;
+    }
 
     if (this.ws) {
       try {
@@ -118,6 +206,28 @@ export class DiscoveryClient {
       this.mode = next;
       this.callbacks.onModeChanged(next);
     }
+  }
+
+  private flushPendingSignals() {
+    if (this.pendingSignals.length === 0) return;
+    const cutoff = Date.now() - 10_000;
+    const queued = this.pendingSignals.splice(0, this.pendingSignals.length);
+    for (const item of queued) {
+      if (item.ts >= cutoff) {
+        this.sendSignal(item.to, item.payload);
+      }
+    }
+  }
+
+  private getRelayPresenceTopic(): string {
+    const scope = this.identity.roomId
+      ? `room-${encodeURIComponent(this.identity.roomId)}`
+      : `net-${encodeURIComponent(this.networkKey)}`;
+    return `sightline/v1/presence/${scope}`;
+  }
+
+  private getRelayInboxTopic(peerId: string): string {
+    return `sightline/v1/inbox/${encodeURIComponent(peerId)}`;
   }
 
   private initBroadcastChannel() {
@@ -148,10 +258,8 @@ export class DiscoveryClient {
             lastSeen: Date.now(),
           });
           this.emitMergedPeers();
-        } else {
-          if (this.localTabPeers.delete(msg.peerId)) {
-            this.emitMergedPeers();
-          }
+        } else if (this.localTabPeers.delete(msg.peerId)) {
+          this.emitMergedPeers();
         }
 
         if (msg.kind === 'announce') {
@@ -192,7 +300,18 @@ export class DiscoveryClient {
       const ws = new WebSocket(wsUrl);
       this.ws = ws;
 
+      const openTimeout = window.setTimeout(() => {
+        if (!opened && this.ws === ws) {
+          try {
+            ws.close();
+          } catch {
+            // Ignore
+          }
+        }
+      }, 2500);
+
       ws.onopen = () => {
+        window.clearTimeout(openTimeout);
         if (this.destroyed) {
           ws.close();
           return;
@@ -201,6 +320,7 @@ export class DiscoveryClient {
         this.wsFailures = 0;
         this.setMode('websocket');
         this.announce();
+        this.flushPendingSignals();
 
         if (this.heartbeatTimer) window.clearInterval(this.heartbeatTimer);
         this.heartbeatTimer = window.setInterval(() => {
@@ -230,6 +350,7 @@ export class DiscoveryClient {
       };
 
       ws.onclose = () => {
+        window.clearTimeout(openTimeout);
         if (this.heartbeatTimer) {
           window.clearInterval(this.heartbeatTimer);
           this.heartbeatTimer = null;
@@ -238,9 +359,9 @@ export class DiscoveryClient {
         if (!opened) {
           this.wsFailures += 1;
         }
-        if (this.wsFailures >= 2) {
-          // Likely deployed on Vercel serverless without WebSocket upgrade support -> fall back to HTTP polling
-          this.startHttpPolling();
+        if (this.wsFailures >= 1 && !opened) {
+          // Serverless/static deployment (e.g., Vercel) has no /ws upgrade -> switch directly to Serverless WSS Relay
+          this.startServerlessWssRelay();
           return;
         }
         this.setMode('offline');
@@ -251,8 +372,140 @@ export class DiscoveryClient {
         // Error triggers onclose
       };
     } catch {
-      this.startHttpPolling();
+      this.startServerlessWssRelay();
     }
+  }
+
+  private async startServerlessWssRelay() {
+    if (this.destroyed) return;
+
+    // Step 1: Statelessly identify our public IP / subnet group (zero shared server state needed)
+    try {
+      const res = await fetch('/api/signal', { method: 'GET', cache: 'no-store' });
+      if (res.ok) {
+        const data = await res.json();
+        if (data.networkKey) this.networkKey = String(data.networkKey);
+        if (data.networkLabel) this.networkLabel = String(data.networkLabel);
+      }
+    } catch {
+      // Fallback to host-based key if offline/static
+      this.networkKey = `origin-${window.location.host}`;
+      this.networkLabel = 'Room / Network Discovery';
+    }
+
+    if (this.destroyed) return;
+
+    let connectedOnce = false;
+    const fallbackTimer = window.setTimeout(() => {
+      if (!connectedOnce && !this.destroyed && this.mode !== 'relay-wss') {
+        this.startHttpPolling();
+      }
+    }, 6500);
+
+    const mqtt = new MqttWsClient({
+      brokers: PUBLIC_MQTT_BROKERS,
+      clientId: `sightline-${this.identity.peerId}-${Math.random().toString(36).slice(2, 6)}`,
+      onConnect: () => {
+        connectedOnce = true;
+        window.clearTimeout(fallbackTimer);
+        if (this.destroyed) return;
+        this.setMode('relay-wss');
+        mqtt.subscribe(this.getRelayPresenceTopic());
+        mqtt.subscribe(this.getRelayInboxTopic(this.identity.peerId));
+        this.announce();
+        this.flushPendingSignals();
+
+        if (this.heartbeatTimer) window.clearInterval(this.heartbeatTimer);
+        this.heartbeatTimer = window.setInterval(() => {
+          this.publishRelayPresence('announce');
+          this.broadcastLocalTab('pong');
+        }, 4000);
+      },
+      onMessage: (_topic, rawPayload) => {
+        try {
+          const msg = JSON.parse(rawPayload);
+          if (!msg || typeof msg !== 'object') return;
+          if (msg.peerId === this.identity.peerId || msg.from === this.identity.peerId) return;
+
+          if (msg.kind === 'announce' || msg.kind === 'pong') {
+            if (!msg.peerId) return;
+            const sameRoom =
+              Boolean(this.identity.roomId && msg.roomId && this.identity.roomId === msg.roomId) ||
+              (this.identity.roomId === '' && (msg.roomId || '') === '');
+            if (!sameRoom) return;
+
+            this.relayPeers.set(msg.peerId, {
+              peerId: msg.peerId,
+              name: String(msg.name || 'Device'),
+              deviceKind: msg.deviceKind || 'desktop',
+              os: String(msg.os || 'Unknown OS'),
+              browser: String(msg.browser || 'Browser'),
+              roomId: msg.roomId || '',
+              networkLabel: msg.roomId ? `Room ${msg.roomId}` : this.networkLabel,
+              sameSubnet: true,
+              joinedAt: msg.joinedAt || Date.now(),
+              source: 'relay-wss',
+              lastSeen: Date.now(),
+            });
+            this.emitMergedPeers();
+
+            if (msg.kind === 'announce') {
+              this.publishRelayPresence('pong');
+            }
+          } else if (msg.kind === 'leave') {
+            if (this.relayPeers.delete(msg.peerId)) {
+              this.emitMergedPeers();
+            }
+          } else if (msg.kind === 'signal' && msg.to === this.identity.peerId) {
+            this.callbacks.onSignal(msg.from, msg.payload);
+          }
+        } catch {
+          // Ignore invalid relay message
+        }
+      },
+      onDisconnect: () => {
+        if (!this.destroyed) {
+          this.setMode('offline');
+        }
+      },
+    });
+
+    this.mqtt = mqtt;
+    mqtt.subscribe(this.getRelayPresenceTopic());
+    mqtt.subscribe(this.getRelayInboxTopic(this.identity.peerId));
+    mqtt.connect();
+
+    if (this.relayPruneTimer) window.clearInterval(this.relayPruneTimer);
+    this.relayPruneTimer = window.setInterval(() => {
+      const now = Date.now();
+      let changed = false;
+      for (const [id, peer] of this.relayPeers.entries()) {
+        if (now - peer.lastSeen > 12_500) {
+          this.relayPeers.delete(id);
+          changed = true;
+        }
+      }
+      if (changed) {
+        this.emitMergedPeers();
+      }
+    }, 3500);
+  }
+
+  private publishRelayPresence(kind: 'announce' | 'pong') {
+    if (!this.mqtt || !this.mqtt.isConnected()) return;
+    this.mqtt.publish(
+      this.getRelayPresenceTopic(),
+      JSON.stringify({
+        kind,
+        peerId: this.identity.peerId,
+        name: this.identity.name,
+        deviceKind: this.identity.deviceKind,
+        os: this.identity.os,
+        browser: this.identity.browser,
+        roomId: this.identity.roomId,
+        joinedAt: Date.now(),
+      })
+    );
   }
 
   private async startHttpPolling() {
@@ -276,6 +529,7 @@ export class DiscoveryClient {
           ? data.peers.map((p: PeerInfo) => ({ ...p, source: 'http' as const }))
           : [];
         this.emitMergedPeers();
+        this.flushPendingSignals();
         if (Array.isArray(data.messages)) {
           for (const m of data.messages) {
             this.callbacks.onSignal(m.from, m.payload);
@@ -320,7 +574,7 @@ export class DiscoveryClient {
       } catch {
         // Keep trying silently
       }
-    }, 1200);
+    }, 1000);
   }
 
   private announce() {
@@ -331,6 +585,11 @@ export class DiscoveryClient {
           ...this.identity,
         })
       );
+      return;
+    }
+
+    if (this.mode === 'relay-wss' && this.mqtt && this.mqtt.isConnected()) {
+      this.publishRelayPresence('announce');
       return;
     }
 
@@ -361,11 +620,17 @@ export class DiscoveryClient {
     for (const tabPeer of this.localTabPeers.values()) {
       map.set(tabPeer.peerId, tabPeer);
     }
+    for (const relayPeer of this.relayPeers.values()) {
+      if (!map.has(relayPeer.peerId)) {
+        map.set(relayPeer.peerId, relayPeer);
+      }
+    }
     for (const remote of this.remotePeers) {
       if (!map.has(remote.peerId)) {
         map.set(remote.peerId, remote);
       }
     }
-    this.callbacks.onPeersChanged(Array.from(map.values()), this.networkLabel);
+    const activeLabel = this.identity.roomId ? `Room ${this.identity.roomId}` : this.networkLabel;
+    this.callbacks.onPeersChanged(Array.from(map.values()), activeLabel);
   }
 }

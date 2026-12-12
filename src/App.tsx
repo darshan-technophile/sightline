@@ -40,6 +40,7 @@ import type {
   FileTransferItem,
   IcePathStats,
   PeerConnectionPhase,
+  PeerDiagnostics,
   PeerInfo,
   ScreenQualityPreset,
   TextSnippetItem,
@@ -90,6 +91,7 @@ export default function App() {
   const [roomCode, setRoomCode] = useState<string>(initialRoom || generateRoomCode());
   const [activeRoomId, setActiveRoomId] = useState<string>(initialRoom);
   const [lanOnlyIce, setLanOnlyIce] = useState<boolean>(false);
+  const [allowTurnFallback, setAllowTurnFallback] = useState<boolean>(true);
 
   const [transportMode, setTransportMode] = useState<DiscoveryTransportMode>('offline');
   const [networkLabel, setNetworkLabel] = useState<string>('Scanning local network');
@@ -100,6 +102,8 @@ export default function App() {
   const [peerPhases, setPeerPhases] = useState<Record<string, PeerConnectionPhase>>({});
   const [remoteStreams, setRemoteStreams] = useState<Record<string, MediaStream | null>>({});
   const [iceStatsByPeer, setIceStatsByPeer] = useState<Record<string, IcePathStats>>({});
+  const [diagnosticsByPeer, setDiagnosticsByPeer] = useState<Record<string, PeerDiagnostics>>({});
+  const [inspectorOpen, setInspectorOpen] = useState<boolean>(false);
 
   const [localScreenStream, setLocalScreenStream] = useState<MediaStream | null>(null);
   const [qualityPreset, setQualityPreset] = useState<ScreenQualityPreset>('crisp');
@@ -159,8 +163,9 @@ export default function App() {
           setSelectedPeerId((curr) => curr || peerId);
           setBannerError('');
         } else if (phase === 'failed') {
+          setInspectorOpen(true);
           setBannerError(
-            'Peer link timed out before completing ICE handshake. If devices are on separate Wi-Fi bands or strict firewalls, ensure Strict LAN-Only ICE is unchecked and click Retry.'
+            'Peer link timed out before completing ICE handshake. Expand Connection Inspector in the Devices panel to see which stage blocked, or try Direct Pair.'
           );
         }
       },
@@ -173,6 +178,9 @@ export default function App() {
       },
       onStatsUpdate: (peerId, stats) => {
         setIceStatsByPeer((prev) => ({ ...prev, [peerId]: stats }));
+      },
+      onDiagnosticsUpdate: (peerId, diag) => {
+        setDiagnosticsByPeer((prev) => ({ ...prev, [peerId]: diag }));
       },
       onTransferUpdate: (item) => {
         setTransfers((prev) => {
@@ -255,7 +263,8 @@ export default function App() {
 
   useEffect(() => {
     rtcRef.current?.setLanOnlyIce(lanOnlyIce);
-  }, [lanOnlyIce]);
+    rtcRef.current?.setAllowTurnFallback(allowTurnFallback && !lanOnlyIce);
+  }, [lanOnlyIce, allowTurnFallback]);
 
   const handleSaveName = (e: React.FormEvent) => {
     e.preventDefault();
@@ -359,6 +368,7 @@ export default function App() {
 
   const activeRemoteStream = activePeer ? remoteStreams[activePeer.peerId] || null : null;
   const activeStats = activePeer ? iceStatsByPeer[activePeer.peerId] || null : null;
+  const activeDiag = activePeer ? diagnosticsByPeer[activePeer.peerId] || null : null;
 
   const roomInviteUrl = useMemo(() => {
     if (typeof window === 'undefined') return '';
@@ -370,11 +380,13 @@ export default function App() {
   const transportLabel =
     transportMode === 'websocket'
       ? 'Live LAN Discovery'
-      : transportMode === 'http-poll'
-        ? 'Network Poll Discovery'
-        : transportMode === 'local-tab'
-          ? 'Local Tab Discovery'
-          : 'Reconnecting';
+      : transportMode === 'relay-wss'
+        ? 'Serverless Relay (WSS)'
+        : transportMode === 'http-poll'
+          ? 'Network Poll Discovery'
+          : transportMode === 'local-tab'
+            ? 'Local Tab Discovery'
+            : 'Reconnecting';
 
   return (
     <div className="brutal-canvas min-h-screen flex flex-col text-[#F4F4F5] pb-24 lg:pb-16">
@@ -697,7 +709,7 @@ export default function App() {
                     <label className="min-h-[44px] sm:min-h-[32px] flex items-center justify-between gap-2 text-xs text-[#D4D4D8] cursor-pointer select-none">
                       <span className="inline-flex items-center gap-2">
                         <ShieldCheck className="w-4 h-4 text-[#A1A1AA]" />
-                        <span>Strict LAN-Only ICE (no STUN)</span>
+                        <span>Strict LAN-Only ICE (no STUN/TURN)</span>
                       </span>
                       <input
                         type="checkbox"
@@ -706,6 +718,21 @@ export default function App() {
                         className="h-4 w-4 border-2 border-[#52525B] bg-[#09090B] accent-[#FACC15]"
                       />
                     </label>
+
+                    {!lanOnlyIce ? (
+                      <label className="min-h-[40px] sm:min-h-[30px] flex items-center justify-between gap-2 text-xs text-[#A1A1AA] cursor-pointer select-none">
+                        <span className="inline-flex items-center gap-2">
+                          <Wifi className="w-3.5 h-3.5 text-[#A1A1AA]" />
+                          <span>Auto NAT Relay Fallback (TURN)</span>
+                        </span>
+                        <input
+                          type="checkbox"
+                          checked={allowTurnFallback}
+                          onChange={(e) => setAllowTurnFallback(e.target.checked)}
+                          className="h-4 w-4 border-2 border-[#52525B] bg-[#09090B] accent-[#FACC15]"
+                        />
+                      </label>
+                    ) : null}
                   </>
                 ) : null}
               </div>
@@ -825,9 +852,15 @@ export default function App() {
                                     Connected
                                   </button>
                                 ) : isConnecting ? (
-                                  <span className="min-h-[44px] inline-flex items-center px-2.5 text-xs font-bold text-[#FACC15] shrink-0">
-                                    Linking...
-                                  </span>
+                                  <button
+                                    type="button"
+                                    onClick={() => handleDisconnectPeer(peer.peerId)}
+                                    title="Cancel linking"
+                                    className="min-h-[44px] inline-flex items-center gap-1.5 px-2.5 text-xs font-bold text-[#FACC15] hover:text-[#F87171] shrink-0 cursor-pointer"
+                                  >
+                                    <span>Linking...</span>
+                                    <X className="w-3.5 h-3.5" />
+                                  </button>
                                 ) : phase === 'failed' ? (
                                   <button
                                     type="button"
@@ -879,6 +912,98 @@ export default function App() {
                       Direct Serverless Pair (Offer / Answer)
                     </button>
                   </>
+                ) : null}
+              </div>
+
+              {/* Collapsible: Live WebRTC Connection Inspector */}
+              <div className="pt-3 border-t-2 border-[#27272A]">
+                <button
+                  type="button"
+                  onClick={() => setInspectorOpen((o) => !o)}
+                  aria-expanded={inspectorOpen}
+                  className="min-h-[36px] w-full flex items-center justify-between text-xs font-semibold text-[#A1A1AA] hover:text-[#FACC15] cursor-pointer"
+                >
+                  <span className="flex items-center gap-2">
+                    {inspectorOpen ? (
+                      <ChevronUp className="w-3.5 h-3.5" />
+                    ) : (
+                      <ChevronDown className="w-3.5 h-3.5" />
+                    )}
+                    <span>Connection Inspector</span>
+                  </span>
+                  <span className="font-mono text-[11px] text-[#71717A]">
+                    {activeDiag ? activeDiag.iceConnectionState : 'idle'}
+                  </span>
+                </button>
+
+                {inspectorOpen ? (
+                  <div className="mt-2.5 border-2 border-[#27272A] bg-[#09090B] p-3 font-mono text-[11px] text-[#D4D4D8] space-y-1.5">
+                    <div className="flex justify-between gap-2">
+                      <span className="text-[#71717A]">Signaling:</span>
+                      <span className="text-[#F4F4F5]">{transportMode}</span>
+                    </div>
+                    {activeDiag ? (
+                      <>
+                        <div className="flex justify-between gap-2">
+                          <span className="text-[#71717A]">SDP / ICE:</span>
+                          <span>
+                            {activeDiag.signalingState} · {activeDiag.iceConnectionState}
+                          </span>
+                        </div>
+                        <div className="flex justify-between gap-2">
+                          <span className="text-[#71717A]">Conn / Gather:</span>
+                          <span>
+                            {activeDiag.connectionState} · {activeDiag.iceGatheringState}
+                          </span>
+                        </div>
+                        <div className="flex justify-between gap-2">
+                          <span className="text-[#71717A]">Signals O/A:</span>
+                          <span>
+                            ↑{activeDiag.offersSent}/{activeDiag.answersSent} · ↓
+                            {activeDiag.offersReceived}/{activeDiag.answersReceived}
+                          </span>
+                        </div>
+                        <div className="flex justify-between gap-2">
+                          <span className="text-[#71717A]">ICE Cands:</span>
+                          <span>
+                            ↑{activeDiag.candidatesSent} / ↓{activeDiag.candidatesReceived}
+                          </span>
+                        </div>
+                        <div className="flex justify-between gap-2">
+                          <span className="text-[#71717A]">Local Paths:</span>
+                          <span>
+                            ip:{activeDiag.hostIpCandidates} mdns:{activeDiag.hostMdnsCandidates} stun:{activeDiag.srflxCandidates} turn:{activeDiag.relayCandidates}
+                          </span>
+                        </div>
+                        <div className="flex justify-between gap-2">
+                          <span className="text-[#71717A]">Channels:</span>
+                          <span>
+                            ctrl:{activeDiag.controlChannelState} · file:{activeDiag.fileChannelState}
+                          </span>
+                        </div>
+                        {activeDiag.iceRestarted || activeDiag.turnFallbackActive ? (
+                          <div className="text-[#FACC15]">
+                            Recovery: {activeDiag.iceRestarted ? 'ICE Restarted ' : ''}
+                            {activeDiag.turnFallbackActive ? '· TURN Active' : ''}
+                          </div>
+                        ) : null}
+                        {activeDiag.lastError ? (
+                          <div className="text-[#F87171] break-words">
+                            Error: {activeDiag.lastError}
+                          </div>
+                        ) : null}
+                        {activeDiag.hint ? (
+                          <div className="font-sans text-[11px] text-[#FACC15] leading-snug pt-1 border-t border-[#27272A]">
+                            {activeDiag.hint}
+                          </div>
+                        ) : null}
+                      </>
+                    ) : (
+                      <div className="font-sans text-[#71717A]">
+                        Select or connect to a peer to inspect live SDP, ICE candidates, and channel states.
+                      </div>
+                    )}
+                  </div>
                 ) : null}
               </div>
             </>

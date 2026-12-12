@@ -10,7 +10,7 @@ export interface PeerInfo {
   networkLabel: string;
   sameSubnet: boolean;
   joinedAt: number;
-  source: 'ws' | 'http' | 'broadcast' | 'manual';
+  source: 'ws' | 'relay-wss' | 'http' | 'broadcast' | 'manual';
 }
 
 export type PeerConnectionPhase =
@@ -32,6 +32,31 @@ export interface IcePathStats {
   videoHeight?: number;
   videoFps?: number;
   videoBitrateKbps?: number;
+}
+
+export interface PeerDiagnostics {
+  peerId: string;
+  signalingState: RTCSignalingState | 'closed';
+  iceGatheringState: RTCIceGatheringState;
+  iceConnectionState: RTCIceConnectionState;
+  connectionState: RTCPeerConnectionState;
+  polite: boolean;
+  offersSent: number;
+  offersReceived: number;
+  answersSent: number;
+  answersReceived: number;
+  candidatesSent: number;
+  candidatesReceived: number;
+  hostIpCandidates: number;
+  hostMdnsCandidates: number;
+  srflxCandidates: number;
+  relayCandidates: number;
+  iceRestarted: boolean;
+  turnFallbackActive: boolean;
+  controlChannelState: RTCDataChannelState | 'none';
+  fileChannelState: RTCDataChannelState | 'none';
+  lastError?: string;
+  hint?: string;
 }
 
 export type TransferDirection = 'outgoing' | 'incoming';
@@ -73,7 +98,15 @@ export type ScreenQualityPreset = 'crisp' | 'smooth' | 'compact';
 export interface SignalPayload {
   sdp?: RTCSessionDescriptionInit;
   candidate?: RTCIceCandidateInit;
+  bundledCandidates?: RTCIceCandidateInit[];
+  requestRestart?: boolean;
+  enableTurn?: boolean;
   hangup?: boolean;
 }
 
-export type DiscoveryTransportMode = 'websocket' | 'http-poll' | 'local-tab' | 'offline';
+export type DiscoveryTransportMode =
+  | 'websocket'
+  | 'relay-wss'
+  | 'http-poll'
+  | 'local-tab'
+  | 'offline';

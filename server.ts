@@ -175,12 +175,23 @@ async function startServer() {
     res.json({ ok: true, activePeers: peers.size });
   });
 
+  app.get('/api/signal', (req, res) => {
+    const ip = extractClientIp(req);
+    const { networkKey, networkLabel } = deriveNetworkGroup(ip);
+    res.json({ ok: true, networkKey, networkLabel });
+  });
+
   // HTTP signaling & discovery endpoint (also mirrored by /api/signal.ts for Vercel)
   app.post('/api/signal', (req, res) => {
     const body = req.body || {};
     const action = body.action;
     const ip = extractClientIp(req);
     const { networkKey, networkLabel } = deriveNetworkGroup(ip);
+
+    if (action === 'whoami') {
+      res.json({ ok: true, networkKey, networkLabel });
+      return;
+    }
 
     if (action === 'announce') {
       const peerId = String(body.peerId || '').slice(0, 32);

@@ -122,6 +122,14 @@ function sendJson(res: ServerResponse, status: number, data: unknown) {
 
 export default async function handler(req: IncomingMessage & { body?: unknown }, res: ServerResponse) {
   pruneStale();
+  const ip = extractIp(req);
+  const { networkKey, networkLabel } = deriveNetwork(ip);
+
+  if (req.method === 'GET') {
+    sendJson(res, 200, { ok: true, networkKey, networkLabel });
+    return;
+  }
+
   if (req.method !== 'POST') {
     sendJson(res, 405, { error: 'Method not allowed' });
     return;
@@ -129,8 +137,11 @@ export default async function handler(req: IncomingMessage & { body?: unknown },
 
   const body = await readJsonBody(req);
   const action = String(body.action || '');
-  const ip = extractIp(req);
-  const { networkKey, networkLabel } = deriveNetwork(ip);
+
+  if (action === 'whoami') {
+    sendJson(res, 200, { ok: true, networkKey, networkLabel });
+    return;
+  }
 
   if (action === 'announce') {
     const peerId = String(body.peerId || '').slice(0, 32);
