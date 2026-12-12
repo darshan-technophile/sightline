@@ -27,6 +27,25 @@ interface ConnectedPeer {
 }
 
 const peers = new Map<string, ConnectedPeer>();
+const signalMailbox = new Map<string, Array<{ from: string; payload: unknown; ts: number }>>();
+
+function queueMailboxSignal(to: string, from: string, payload: unknown) {
+  let box = signalMailbox.get(to);
+  if (!box) {
+    box = [];
+    signalMailbox.set(to, box);
+  }
+  box.push({ from, payload, ts: Date.now() });
+  if (box.length > 120) box.shift();
+}
+
+function drainMailboxSignals(peerId: string) {
+  const box = signalMailbox.get(peerId);
+  if (!box) return [];
+  signalMailbox.delete(peerId);
+  const cutoff = Date.now() - 25_000;
+  return box.filter((m) => m.ts >= cutoff);
+}
 
 function extractClientIp(req: http.IncomingMessage): string {
   const xff = req.headers['x-forwarded-for'];
@@ -169,7 +188,7 @@ setInterval(() => {
 async function startServer() {
   const app = express();
   app.set('trust proxy', true);
-  app.use(express.json({ limit: '256kb' }));
+  app.use(express.json({ limit: '2mb' }));
 
   app.get('/api/health', (_req, res) => {
     res.json({ ok: true, activePeers: peers.size });
@@ -219,7 +238,8 @@ async function startServer() {
       peers.set(peerId, updated);
       broadcastPeerLists();
 
-      const messages = updated.inbox.splice(0, updated.inbox.length);
+      const buffered = drainMailboxSignals(peerId);
+      const messages = [...buffered, ...updated.inbox.splice(0, updated.inbox.length)];
       res.json({
         ok: true,
         networkLabel: roomId ? `Room ${roomId}` : networkLabel,
@@ -252,7 +272,8 @@ async function startServer() {
       const to = String(body.to || '').slice(0, 32);
       const target = peers.get(to);
       if (!target) {
-        res.status(404).json({ error: 'Target peer not found' });
+        queueMailboxSignal(to, from, body.payload);
+        res.json({ ok: true, buffered: true });
         return;
       }
       if (target.ws && target.ws.readyState === WebSocket.OPEN) {
@@ -355,11 +376,25 @@ async function startServer() {
               peers: getVisiblePeersFor(peerRecord),
             })
           );
+          const buffered = drainMailboxSignals(peerId);
+          for (const item of buffered) {
+            ws.send(
+              JSON.stringify({
+                type: 'signal',
+                from: item.from,
+                to: peerId,
+                payload: item.payload,
+              })
+            );
+          }
           broadcastPeerLists();
         } else if (msg.type === 'signal' && currentPeerId) {
           const to = String(msg.to || '').slice(0, 32);
           const target = peers.get(to);
-          if (!target) return;
+          if (!target) {
+            queueMailboxSignal(to, currentPeerId, msg.payload);
+            return;
+          }
           if (target.ws && target.ws.readyState === WebSocket.OPEN) {
             target.ws.send(
               JSON.stringify({

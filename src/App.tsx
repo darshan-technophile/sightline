@@ -91,7 +91,7 @@ export default function App() {
   const [roomCode, setRoomCode] = useState<string>(initialRoom || generateRoomCode());
   const [activeRoomId, setActiveRoomId] = useState<string>(initialRoom);
   const [lanOnlyIce, setLanOnlyIce] = useState<boolean>(false);
-  const [allowTurnFallback, setAllowTurnFallback] = useState<boolean>(true);
+  const [allowRelayFallback, setAllowRelayFallback] = useState<boolean>(true);
 
   const [transportMode, setTransportMode] = useState<DiscoveryTransportMode>('offline');
   const [networkLabel, setNetworkLabel] = useState<string>('Scanning local network');
@@ -263,8 +263,8 @@ export default function App() {
 
   useEffect(() => {
     rtcRef.current?.setLanOnlyIce(lanOnlyIce);
-    rtcRef.current?.setAllowTurnFallback(allowTurnFallback && !lanOnlyIce);
-  }, [lanOnlyIce, allowTurnFallback]);
+    rtcRef.current?.setAllowRelayFallback(allowRelayFallback && !lanOnlyIce);
+  }, [lanOnlyIce, allowRelayFallback]);
 
   const handleSaveName = (e: React.FormEvent) => {
     e.preventDefault();
@@ -709,7 +709,7 @@ export default function App() {
                     <label className="min-h-[44px] sm:min-h-[32px] flex items-center justify-between gap-2 text-xs text-[#D4D4D8] cursor-pointer select-none">
                       <span className="inline-flex items-center gap-2">
                         <ShieldCheck className="w-4 h-4 text-[#A1A1AA]" />
-                        <span>Strict LAN-Only ICE (no STUN/TURN)</span>
+                        <span>Strict LAN-Only (No STUN/Relay)</span>
                       </span>
                       <input
                         type="checkbox"
@@ -723,12 +723,12 @@ export default function App() {
                       <label className="min-h-[40px] sm:min-h-[30px] flex items-center justify-between gap-2 text-xs text-[#A1A1AA] cursor-pointer select-none">
                         <span className="inline-flex items-center gap-2">
                           <Wifi className="w-3.5 h-3.5 text-[#A1A1AA]" />
-                          <span>Auto NAT Relay Fallback (TURN)</span>
+                          <span>Auto Relay Fallback (if UDP blocked)</span>
                         </span>
                         <input
                           type="checkbox"
-                          checked={allowTurnFallback}
-                          onChange={(e) => setAllowTurnFallback(e.target.checked)}
+                          checked={allowRelayFallback}
+                          onChange={(e) => setAllowRelayFallback(e.target.checked)}
                           className="h-4 w-4 border-2 border-[#52525B] bg-[#09090B] accent-[#FACC15]"
                         />
                       </label>
@@ -981,10 +981,10 @@ export default function App() {
                             ctrl:{activeDiag.controlChannelState} · file:{activeDiag.fileChannelState}
                           </span>
                         </div>
-                        {activeDiag.iceRestarted || activeDiag.turnFallbackActive ? (
+                        {activeDiag.iceRestarted || activeDiag.relayFallbackActive ? (
                           <div className="text-[#FACC15]">
                             Recovery: {activeDiag.iceRestarted ? 'ICE Restarted ' : ''}
-                            {activeDiag.turnFallbackActive ? '· TURN Active' : ''}
+                            {activeDiag.relayFallbackActive ? '· Relay Fallback Active' : ''}
                           </div>
                         ) : null}
                         {activeDiag.lastError ? (

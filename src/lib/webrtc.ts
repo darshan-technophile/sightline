@@ -4,40 +4,24 @@ import type {
   IcePathStats,
   PeerConnectionPhase,
   PeerDiagnostics,
+  RelayPayload,
   ScreenQualityPreset,
   SignalPayload,
   TextSnippetItem,
 } from '@/src/types/p2p';
 
-const CHUNK_SIZE = 16384; // 16 KB: universally safe max message size across all WebRTC browsers
+const CHUNK_SIZE = 16384; // 16 KB: universally safe WebRTC DataChannel chunk size
+const RELAY_CHUNK_SIZE = 24576; // 24 KB binary slice for WSS relay fallback (~32 KB base64)
 const HIGH_WATER_MARK = 1024 * 1024; // 1 MB buffer ceiling
 const LOW_WATER_THRESHOLD = 262144; // 256 KB resume threshold
-const RECOVERY_DELAY_MS = 6_500;
+const ICE_RESTART_DELAY_MS = 3_800;
+const RELAY_FALLBACK_DELAY_MS = 7_500;
 const CONNECT_TIMEOUT_MS = 20_000;
 
 const STUN_SERVERS: RTCIceServer[] = [
   { urls: 'stun:stun.l.google.com:19302' },
   { urls: 'stun:stun1.l.google.com:19302' },
   { urls: 'stun:stun.cloudflare.com:3478' },
-  { urls: 'stun:openrelay.metered.ca:80' },
-];
-
-const TURN_FALLBACK_SERVERS: RTCIceServer[] = [
-  {
-    urls: 'turn:openrelay.metered.ca:80',
-    username: 'openrelayproject',
-    credential: 'openrelayproject',
-  },
-  {
-    urls: 'turn:openrelay.metered.ca:443',
-    username: 'openrelayproject',
-    credential: 'openrelayproject',
-  },
-  {
-    urls: 'turns:openrelay.metered.ca:443',
-    username: 'openrelayproject',
-    credential: 'openrelayproject',
-  },
 ];
 
 interface OutgoingQueueItem {
@@ -59,6 +43,13 @@ interface IncomingFileBuffer {
   speedBytesPerSec: number;
 }
 
+interface RelayScreenReceiver {
+  canvas: HTMLCanvasElement;
+  ctx: CanvasRenderingContext2D;
+  stream: MediaStream;
+  drawing: boolean;
+}
+
 export interface PeerConnectionCallbacks {
   onPhaseChange: (peerId: string, phase: PeerConnectionPhase) => void;
   onRemoteStream: (peerId: string, stream: MediaStream | null) => void;
@@ -72,22 +63,27 @@ export interface PeerConnectionCallbacks {
 interface ManagedPeer {
   peerId: string;
   peerName: string;
+  sessionId: string;
   pc: RTCPeerConnection;
   controlChannel: RTCDataChannel | null;
   fileChannel: RTCDataChannel | null;
   makingOffer: boolean;
   ignoreOffer: boolean;
+  suppressNegotiationNeeded: boolean;
   polite: boolean;
   isCaller: boolean;
   isManual: boolean;
   needsNegotiation: boolean;
   bundledSent: boolean;
+  relayFallbackActive: boolean;
   phase: PeerConnectionPhase;
   remoteStream: MediaStream | null;
+  relayScreenReceiver: RelayScreenReceiver | null;
   localCandidates: RTCIceCandidateInit[];
   pendingCandidates: RTCIceCandidateInit[];
   signalQueue: Promise<void>;
-  recoveryTimer: number | null;
+  restartTimer: number | null;
+  relayTimer: number | null;
   connectTimer: number | null;
   statsTimer: number | null;
   prevBytesSent: number;
@@ -125,15 +121,40 @@ function serializeDescription(desc: RTCSessionDescription): RTCSessionDescriptio
   };
 }
 
+function arrayBufferToBase64(buffer: ArrayBuffer): string {
+  const bytes = new Uint8Array(buffer);
+  let binary = '';
+  const chunk = 0x8000;
+  for (let i = 0; i < bytes.length; i += chunk) {
+    binary += String.fromCharCode(...bytes.subarray(i, i + chunk));
+  }
+  return btoa(binary);
+}
+
+function base64ToArrayBuffer(b64: string): ArrayBuffer {
+  const binary = atob(b64);
+  const bytes = new Uint8Array(binary.length);
+  for (let i = 0; i < binary.length; i++) {
+    bytes[i] = binary.charCodeAt(i);
+  }
+  return bytes.buffer;
+}
+
 export class WebRTCManager {
   private myPeerId: string;
   private myName: string;
   private lanOnlyIce = false;
-  private allowTurnFallback = true;
+  private allowRelayFallback = true;
+  private customIceServers: RTCIceServer[] = [];
   private callbacks: PeerConnectionCallbacks;
   private peers = new Map<string, ManagedPeer>();
   private localScreenStream: MediaStream | null = null;
   private screenPreset: ScreenQualityPreset = 'crisp';
+
+  // Relay screen frame capture state (used only when a connected peer uses Relay Fallback)
+  private relayCaptureTimer: number | null = null;
+  private relayCaptureVideo: HTMLVideoElement | null = null;
+  private relayCaptureCanvas: HTMLCanvasElement | null = null;
 
   constructor(myPeerId: string, myName: string, callbacks: PeerConnectionCallbacks) {
     this.myPeerId = myPeerId;
@@ -149,20 +170,21 @@ export class WebRTCManager {
     this.lanOnlyIce = lanOnly;
   }
 
-  setAllowTurnFallback(allow: boolean) {
-    this.allowTurnFallback = allow;
+  setAllowRelayFallback(allow: boolean) {
+    this.allowRelayFallback = allow;
   }
 
-  getIceConfig(includeTurn = false): RTCConfiguration {
+  setCustomIceServers(servers: RTCIceServer[]) {
+    this.customIceServers = servers;
+  }
+
+  getIceConfig(): RTCConfiguration {
     if (this.lanOnlyIce) {
       // Strictly local host / mDNS .local ICE candidates — zero external STUN/TURN touched
       return { iceServers: [], iceCandidatePoolSize: 2 };
     }
-    const iceServers = includeTurn
-      ? [...STUN_SERVERS, ...TURN_FALLBACK_SERVERS]
-      : [...STUN_SERVERS];
     return {
-      iceServers,
+      iceServers: [...STUN_SERVERS, ...this.customIceServers],
       iceCandidatePoolSize: 4,
     };
   }
@@ -184,7 +206,10 @@ export class WebRTCManager {
       this.closePeer(peerId);
     }
 
-    const managed = this.createManagedPeer(peerId, peerName, true, false);
+    const sessionId = `${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 6)}`;
+    const managed = this.createManagedPeer(peerId, peerName, sessionId, true, false);
+    managed.suppressNegotiationNeeded = true;
+
     this.peers.set(peerId, managed);
     this.setPeerPhase(managed, 'connecting');
     this.startTimers(managed);
@@ -203,16 +228,9 @@ export class WebRTCManager {
       }
     }
 
-    // Ensure initial offer fires deterministically even if a browser delays onnegotiationneeded
-    queueMicrotask(() => {
-      if (
-        this.peers.get(peerId) === managed &&
-        managed.diag.offersSent === 0 &&
-        !managed.makingOffer &&
-        managed.pc.signalingState === 'stable'
-      ) {
-        this.triggerNegotiation(managed, false);
-      }
+    // Trigger exactly ONE clean initial offer (no double-offer race with onnegotiationneeded)
+    void this.triggerNegotiation(managed, false).finally(() => {
+      managed.suppressNegotiationNeeded = false;
     });
 
     return managed;
@@ -221,31 +239,37 @@ export class WebRTCManager {
   private createManagedPeer(
     peerId: string,
     peerName: string,
+    sessionId: string,
     isCaller: boolean,
     isManual: boolean
   ): ManagedPeer {
-    const pc = new RTCPeerConnection(this.getIceConfig(false));
+    const pc = new RTCPeerConnection(this.getIceConfig());
     const polite = this.myPeerId < peerId;
 
     return {
       peerId,
       peerName,
+      sessionId,
       pc,
       controlChannel: null,
       fileChannel: null,
       makingOffer: false,
       ignoreOffer: false,
+      suppressNegotiationNeeded: false,
       polite,
       isCaller,
       isManual,
       needsNegotiation: false,
       bundledSent: false,
+      relayFallbackActive: false,
       phase: 'connecting',
       remoteStream: null,
+      relayScreenReceiver: null,
       localCandidates: [],
       pendingCandidates: [],
       signalQueue: Promise.resolve(),
-      recoveryTimer: null,
+      restartTimer: null,
+      relayTimer: null,
       connectTimer: null,
       statsTimer: null,
       prevBytesSent: 0,
@@ -274,6 +298,7 @@ export class WebRTCManager {
         relayCandidates: 0,
         iceRestarted: false,
         turnFallbackActive: false,
+        relayFallbackActive: false,
         controlChannelState: 'none',
         fileChannelState: 'none',
       },
@@ -287,12 +312,36 @@ export class WebRTCManager {
     }
 
     let managed = this.peers.get(fromPeerId);
-    if (!managed) {
-      managed = this.createReceiverPeer(fromPeerId, fromName);
+
+    const isStalePeer =
+      managed &&
+      (managed.phase === 'failed' ||
+        managed.phase === 'disconnected' ||
+        managed.pc.connectionState === 'failed' ||
+        managed.pc.connectionState === 'closed' ||
+        (!managed.isCaller &&
+          !managed.makingOffer &&
+          managed.pc.signalingState === 'stable' &&
+          Boolean(payload.sessionId && payload.sessionId !== managed.sessionId && payload.sdp?.type === 'offer')));
+
+    if (isStalePeer) {
+      this.closePeer(fromPeerId);
+      managed = undefined;
     }
 
-    // Serialize signaling per peer so early ICE candidates are never processed out-of-order
-    // before setRemoteDescription completes.
+    if (!managed) {
+      const sessionId =
+        payload.sessionId || `${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 6)}`;
+      managed = this.createReceiverPeer(fromPeerId, fromName, sessionId);
+    } else if (payload.sessionId && payload.sdp?.type === 'offer' && managed.polite) {
+      managed.sessionId = payload.sessionId;
+    }
+
+    if (payload.relay) {
+      this.handleRelayPayload(managed, payload.relay);
+      return Promise.resolve();
+    }
+
     const target = managed;
     target.signalQueue = target.signalQueue
       .then(() => this.processSignal(target, fromPeerId, payload))
@@ -310,10 +359,6 @@ export class WebRTCManager {
   ) {
     const { pc } = managed;
     if (pc.signalingState === 'closed') return;
-
-    if (payload.enableTurn && !this.lanOnlyIce && this.allowTurnFallback && !managed.diag.turnFallbackActive) {
-      this.applyTurnConfig(managed);
-    }
 
     if (payload.requestRestart) {
       await this.triggerNegotiation(managed, true);
@@ -336,12 +381,11 @@ export class WebRTCManager {
           return;
         }
 
-        // Explicit rollback on polite peer prevents InvalidStateError in Safari/Chromium glare
         if (offerCollision && pc.signalingState !== 'stable') {
           try {
             await pc.setLocalDescription({ type: 'rollback' });
           } catch {
-            // Browser handles implicit rollback on setRemoteDescription
+            // Implicit rollback supported by modern browsers
           }
         }
 
@@ -354,6 +398,7 @@ export class WebRTCManager {
           if (pc.localDescription) {
             managed.diag.answersSent += 1;
             this.sendSignalToPeer(managed, fromPeerId, {
+              sessionId: managed.sessionId,
               sdp: serializeDescription(pc.localDescription),
             });
           }
@@ -374,6 +419,272 @@ export class WebRTCManager {
     }
 
     this.emitDiagnostics(managed);
+  }
+
+  private handleRelayPayload(managed: ManagedPeer, relay: RelayPayload) {
+    if (relay.kind === 'relay-activate') {
+      if (!this.lanOnlyIce && this.allowRelayFallback) {
+        this.activateRelayFallback(managed, true);
+      }
+      return;
+    }
+
+    if (relay.kind === 'relay-ack') {
+      if (!this.lanOnlyIce && this.allowRelayFallback) {
+        this.activateRelayFallback(managed, false);
+      }
+      return;
+    }
+
+    if (relay.kind === 'snippet' && typeof relay.text === 'string') {
+      this.callbacks.onTextSnippet({
+        id: relay.id || crypto.randomUUID(),
+        peerId: managed.peerId,
+        peerName: managed.peerName,
+        direction: 'incoming',
+        text: relay.text,
+        timestamp: Date.now(),
+      });
+      return;
+    }
+
+    if (relay.kind === 'file-meta' && relay.id && relay.name !== undefined && relay.size !== undefined) {
+      managed.incomingCurrent = {
+        id: relay.id,
+        name: relay.name,
+        size: relay.size,
+        mimeType: relay.mimeType || 'application/octet-stream',
+        chunks: [],
+        bytesReceived: 0,
+        startedAt: Date.now(),
+        lastTickAt: performance.now(),
+        lastTickBytes: 0,
+        speedBytesPerSec: 0,
+      };
+      this.callbacks.onTransferUpdate({
+        id: relay.id,
+        peerId: managed.peerId,
+        peerName: managed.peerName,
+        direction: 'incoming',
+        name: relay.name,
+        size: relay.size,
+        mimeType: relay.mimeType || 'application/octet-stream',
+        bytesTransferred: 0,
+        speedBytesPerSec: 0,
+        status: 'transferring',
+        startedAt: managed.incomingCurrent.startedAt,
+      });
+      if (relay.size === 0) {
+        this.finalizeIncomingFile(managed);
+      }
+      return;
+    }
+
+    if (relay.kind === 'file-chunk' && relay.dataB64) {
+      const buf = managed.incomingCurrent;
+      if (!buf || (relay.id && buf.id !== relay.id)) return;
+      const chunk = base64ToArrayBuffer(relay.dataB64);
+      buf.chunks.push(chunk);
+      buf.bytesReceived += chunk.byteLength;
+
+      const now = performance.now();
+      const dt = (now - buf.lastTickAt) / 1000;
+      if (dt >= 0.2 || buf.bytesReceived >= buf.size) {
+        const deltaBytes = buf.bytesReceived - buf.lastTickBytes;
+        buf.speedBytesPerSec = dt > 0 ? deltaBytes / dt : buf.speedBytesPerSec;
+        buf.lastTickAt = now;
+        buf.lastTickBytes = buf.bytesReceived;
+        this.callbacks.onTransferUpdate({
+          id: buf.id,
+          peerId: managed.peerId,
+          peerName: managed.peerName,
+          direction: 'incoming',
+          name: buf.name,
+          size: buf.size,
+          mimeType: buf.mimeType,
+          bytesTransferred: Math.min(buf.bytesReceived, buf.size),
+          speedBytesPerSec: buf.speedBytesPerSec,
+          status: 'transferring',
+          startedAt: buf.startedAt,
+        });
+      }
+
+      if (buf.bytesReceived >= buf.size) {
+        this.finalizeIncomingFile(managed);
+      }
+      return;
+    }
+
+    if (relay.kind === 'file-cancel' && relay.id) {
+      this.handleFileCancel(managed, relay.id);
+      return;
+    }
+
+    if (relay.kind === 'screen-frame' && relay.dataUrl) {
+      this.renderRelayScreenFrame(managed, relay.dataUrl);
+      return;
+    }
+
+    if (relay.kind === 'screen-stopped') {
+      this.cleanupRelayScreenReceiver(managed);
+      if (!this.isWebRtcDirectOpen(managed)) {
+        managed.remoteStream = null;
+        this.callbacks.onRemoteStream(managed.peerId, null);
+      }
+    }
+  }
+
+  private activateRelayFallback(managed: ManagedPeer, sendAck: boolean) {
+    managed.relayFallbackActive = true;
+    managed.diag.relayFallbackActive = true;
+
+    if (sendAck) {
+      this.sendSignalToPeer(managed, managed.peerId, {
+        sessionId: managed.sessionId,
+        relay: { kind: 'relay-ack' },
+      });
+    }
+
+    if (managed.phase !== 'connected') {
+      this.setPeerPhase(managed, 'connected');
+    }
+
+    this.callbacks.onStatsUpdate(managed.peerId, {
+      candidateType: 'relay',
+      protocol: 'wss-relay',
+      rttMs: null,
+      availableBitrateKbps: null,
+    });
+
+    // If this side is currently sharing a screen, begin adaptive relay frame stream if P2P media isn't up
+    if (this.localScreenStream && !this.isWebRtcDirectOpen(managed)) {
+      this.ensureRelayScreenCaptureRunning();
+    }
+  }
+
+  private renderRelayScreenFrame(managed: ManagedPeer, dataUrl: string) {
+    if (this.isWebRtcDirectOpen(managed) && managed.remoteStream) {
+      return;
+    }
+
+    let receiver = managed.relayScreenReceiver;
+    if (!receiver) {
+      const canvas = document.createElement('canvas');
+      canvas.width = 1280;
+      canvas.height = 720;
+      const ctx = canvas.getContext('2d');
+      if (!ctx) return;
+      const stream = canvas.captureStream(10);
+      receiver = { canvas, ctx, stream, drawing: false };
+      managed.relayScreenReceiver = receiver;
+      managed.remoteStream = stream;
+      this.callbacks.onRemoteStream(managed.peerId, stream);
+    }
+
+    if (receiver.drawing) return;
+    receiver.drawing = true;
+    const img = new Image();
+    img.onload = () => {
+      if (managed.relayScreenReceiver !== receiver) return;
+      if (img.naturalWidth > 0 && img.naturalHeight > 0) {
+        if (
+          receiver.canvas.width !== img.naturalWidth ||
+          receiver.canvas.height !== img.naturalHeight
+        ) {
+          receiver.canvas.width = img.naturalWidth;
+          receiver.canvas.height = img.naturalHeight;
+        }
+        receiver.ctx.drawImage(img, 0, 0);
+      }
+      receiver.drawing = false;
+    };
+    img.onerror = () => {
+      receiver.drawing = false;
+    };
+    img.src = dataUrl;
+  }
+
+  private cleanupRelayScreenReceiver(managed: ManagedPeer) {
+    if (managed.relayScreenReceiver) {
+      managed.relayScreenReceiver.stream.getTracks().forEach((t) => t.stop());
+      managed.relayScreenReceiver = null;
+    }
+  }
+
+  private ensureRelayScreenCaptureRunning() {
+    if (!this.localScreenStream) {
+      this.stopRelayScreenCapture();
+      return;
+    }
+
+    const needsRelay = Array.from(this.peers.values()).some(
+      (p) => p.relayFallbackActive && !this.isWebRtcDirectOpen(p)
+    );
+    if (!needsRelay) {
+      this.stopRelayScreenCapture();
+      return;
+    }
+
+    if (this.relayCaptureTimer) return;
+
+    const video = document.createElement('video');
+    video.muted = true;
+    video.playsInline = true;
+    video.srcObject = this.localScreenStream;
+    video.play().catch(() => {});
+
+    const canvas = document.createElement('canvas');
+    const ctx = canvas.getContext('2d');
+    this.relayCaptureVideo = video;
+    this.relayCaptureCanvas = canvas;
+
+    this.relayCaptureTimer = window.setInterval(() => {
+      if (!this.localScreenStream || !ctx || video.readyState < 2 || video.videoWidth === 0) {
+        return;
+      }
+
+      const maxWidth = this.screenPreset === 'compact' ? 960 : 1280;
+      const scale = Math.min(1, maxWidth / video.videoWidth);
+      const w = Math.max(2, Math.round(video.videoWidth * scale));
+      const h = Math.max(2, Math.round(video.videoHeight * scale));
+      if (canvas.width !== w || canvas.height !== h) {
+        canvas.width = w;
+        canvas.height = h;
+      }
+      ctx.drawImage(video, 0, 0, w, h);
+      const dataUrl = canvas.toDataURL('image/jpeg', 0.62);
+
+      for (const peer of this.peers.values()) {
+        if (peer.relayFallbackActive && !this.isWebRtcDirectOpen(peer)) {
+          this.sendSignalToPeer(peer, peer.peerId, {
+            sessionId: peer.sessionId,
+            relay: { kind: 'screen-frame', dataUrl },
+          });
+        }
+      }
+    }, 180);
+  }
+
+  private stopRelayScreenCapture() {
+    if (this.relayCaptureTimer) {
+      window.clearInterval(this.relayCaptureTimer);
+      this.relayCaptureTimer = null;
+    }
+    if (this.relayCaptureVideo) {
+      this.relayCaptureVideo.srcObject = null;
+      this.relayCaptureVideo = null;
+    }
+    this.relayCaptureCanvas = null;
+  }
+
+  private isWebRtcDirectOpen(managed: ManagedPeer): boolean {
+    return (
+      managed.pc.connectionState === 'connected' ||
+      managed.pc.iceConnectionState === 'connected' ||
+      managed.pc.iceConnectionState === 'completed' ||
+      managed.controlChannel?.readyState === 'open' ||
+      managed.fileChannel?.readyState === 'open'
+    );
   }
 
   private async handleIncomingCandidate(managed: ManagedPeer, candidate: RTCIceCandidateInit) {
@@ -404,8 +715,8 @@ export class WebRTCManager {
     }
   }
 
-  private createReceiverPeer(peerId: string, peerName: string): ManagedPeer {
-    const managed = this.createManagedPeer(peerId, peerName, false, false);
+  private createReceiverPeer(peerId: string, peerName: string, sessionId: string): ManagedPeer {
+    const managed = this.createManagedPeer(peerId, peerName, sessionId, false, false);
     this.peers.set(peerId, managed);
     this.setPeerPhase(managed, 'connecting');
     this.startTimers(managed);
@@ -455,8 +766,8 @@ export class WebRTCManager {
       if (pc.localDescription) {
         managed.diag.offersSent += 1;
         this.sendSignalToPeer(managed, peerId, {
+          sessionId: managed.sessionId,
           sdp: serializeDescription(pc.localDescription),
-          enableTurn: managed.diag.turnFallbackActive || undefined,
         });
       }
     } catch (err) {
@@ -467,21 +778,13 @@ export class WebRTCManager {
     }
   }
 
-  private applyTurnConfig(managed: ManagedPeer) {
-    if (this.lanOnlyIce || !this.allowTurnFallback) return;
-    try {
-      managed.pc.setConfiguration(this.getIceConfig(true));
-      managed.diag.turnFallbackActive = true;
-    } catch {
-      // Some older browsers do not allow setConfiguration mid-session
-    }
-  }
-
   private setPeerPhase(managed: ManagedPeer, phase: PeerConnectionPhase) {
     managed.phase = phase;
     if (phase === 'connected') {
       this.clearTimers(managed);
-      this.startStatsLoop(managed);
+      if (this.isWebRtcDirectOpen(managed)) {
+        this.startStatsLoop(managed);
+      }
     } else if (phase === 'failed' || phase === 'disconnected') {
       this.clearTimers(managed);
       this.stopStatsLoop(managed);
@@ -493,37 +796,45 @@ export class WebRTCManager {
   private startTimers(managed: ManagedPeer) {
     this.clearTimers(managed);
 
-    // Stage 2 automatic recovery: if direct host + STUN hasn't connected after 6.5s,
-    // escalate with TURN relay fallback (if enabled) and trigger a fresh ICE restart.
-    managed.recoveryTimer = window.setTimeout(() => {
+    // Stage 1 recovery (3.8s): impolite peer runs a clean ICE restart if still checking
+    managed.restartTimer = window.setTimeout(() => {
       if (
         this.peers.get(managed.peerId) !== managed ||
         managed.phase === 'connected' ||
-        managed.pc.connectionState === 'connected'
+        this.isWebRtcDirectOpen(managed)
       ) {
         return;
       }
-
-      if (!this.lanOnlyIce && this.allowTurnFallback && !managed.diag.turnFallbackActive) {
-        this.applyTurnConfig(managed);
+      if (!managed.polite) {
+        void this.triggerNegotiation(managed, true);
       }
+    }, ICE_RESTART_DELAY_MS);
 
-      if (managed.isCaller || !managed.polite) {
-        this.triggerNegotiation(managed, true);
-      } else {
+    // Stage 2 recovery (7.5s): if direct WebRTC UDP is blocked by router AP isolation / mDNS / firewall,
+    // seamlessly activate PairDrop-style Relay Fallback over the signaling WebSocket instead of hanging!
+    managed.relayTimer = window.setTimeout(() => {
+      if (
+        this.peers.get(managed.peerId) !== managed ||
+        managed.phase === 'connected' ||
+        this.isWebRtcDirectOpen(managed)
+      ) {
+        return;
+      }
+      if (!this.lanOnlyIce && this.allowRelayFallback && !managed.relayFallbackActive) {
         this.sendSignalToPeer(managed, managed.peerId, {
-          enableTurn: managed.diag.turnFallbackActive || undefined,
-          requestRestart: true,
+          sessionId: managed.sessionId,
+          relay: { kind: 'relay-activate' },
         });
+        this.activateRelayFallback(managed, false);
       }
-      this.emitDiagnostics(managed);
-    }, RECOVERY_DELAY_MS);
+    }, RELAY_FALLBACK_DELAY_MS);
 
     managed.connectTimer = window.setTimeout(() => {
       if (
         this.peers.get(managed.peerId) === managed &&
         managed.phase === 'connecting' &&
-        managed.pc.connectionState !== 'connected'
+        !this.isWebRtcDirectOpen(managed) &&
+        !managed.relayFallbackActive
       ) {
         this.setPeerPhase(managed, 'failed');
       }
@@ -531,9 +842,13 @@ export class WebRTCManager {
   }
 
   private clearTimers(managed: ManagedPeer) {
-    if (managed.recoveryTimer) {
-      window.clearTimeout(managed.recoveryTimer);
-      managed.recoveryTimer = null;
+    if (managed.restartTimer) {
+      window.clearTimeout(managed.restartTimer);
+      managed.restartTimer = null;
+    }
+    if (managed.relayTimer) {
+      window.clearTimeout(managed.relayTimer);
+      managed.relayTimer = null;
     }
     if (managed.connectTimer) {
       window.clearTimeout(managed.connectTimer);
@@ -543,6 +858,9 @@ export class WebRTCManager {
 
   private buildDiagnosticsHint(managed: ManagedPeer): string | undefined {
     const { diag } = managed;
+    if (managed.relayFallbackActive && !this.isWebRtcDirectOpen(managed)) {
+      return 'Connected via Relay Fallback because direct P2P UDP was blocked by network/mDNS/AP isolation.';
+    }
     if (managed.phase === 'connected') return undefined;
 
     if (diag.offersSent > 0 && diag.answersReceived === 0) {
@@ -554,17 +872,14 @@ export class WebRTCManager {
     if (
       diag.iceConnectionState === 'checking' &&
       diag.hostIpCandidates === 0 &&
-      diag.hostMdnsCandidates > 0 &&
-      diag.relayCandidates === 0
+      diag.hostMdnsCandidates > 0
     ) {
       return this.lanOnlyIce
-        ? 'Only .local mDNS candidates exist and Strict LAN-Only ICE is on. Uncheck Strict LAN-Only ICE to allow STUN/TURN.'
-        : 'Browser masked LAN IPs with .local mDNS; escalating to TURN relay if router blocks mDNS or NAT hairpinning.';
+        ? 'Only .local mDNS candidates exist and Strict LAN-Only is on. Uncheck Strict LAN-Only to allow STUN/Relay.'
+        : 'Browser masked LAN IPs with .local mDNS; will auto-switch to Relay Fallback if router blocks mDNS/UDP.';
     }
     if (managed.phase === 'failed') {
-      return this.lanOnlyIce
-        ? 'Direct LAN handshake timed out. Uncheck Strict LAN-Only ICE and click Retry.'
-        : 'Handshake timed out across local & STUN/TURN paths. Check Wi-Fi AP/Client Isolation or use Direct Pair.';
+      return 'Direct P2P timed out. Enable Auto Relay Fallback or check Wi-Fi AP Isolation.';
     }
     return undefined;
   }
@@ -576,6 +891,7 @@ export class WebRTCManager {
     managed.diag.connectionState = managed.pc.connectionState;
     managed.diag.controlChannelState = managed.controlChannel?.readyState || 'none';
     managed.diag.fileChannelState = managed.fileChannel?.readyState || 'none';
+    managed.diag.relayFallbackActive = managed.relayFallbackActive;
     managed.diag.hint = this.buildDiagnosticsHint(managed);
     this.callbacks.onDiagnosticsUpdate(managed.peerId, { ...managed.diag });
   }
@@ -584,22 +900,36 @@ export class WebRTCManager {
     const connState = managed.pc.connectionState;
     const iceState = managed.pc.iceConnectionState;
 
-    if (
-      connState === 'connected' ||
-      iceState === 'connected' ||
-      iceState === 'completed' ||
-      managed.controlChannel?.readyState === 'open' ||
-      managed.fileChannel?.readyState === 'open'
-    ) {
+    if (this.isWebRtcDirectOpen(managed)) {
+      if (managed.relayFallbackActive) {
+        // Direct WebRTC succeeded — upgrade smoothly out of relay fallback!
+        managed.relayFallbackActive = false;
+        this.cleanupRelayScreenReceiver(managed);
+        this.ensureRelayScreenCaptureRunning();
+      }
       if (managed.phase !== 'connected') {
         this.setPeerPhase(managed, 'connected');
       } else {
+        this.startStatsLoop(managed);
         this.emitDiagnostics(managed);
       }
       return;
     }
 
+    if (managed.relayFallbackActive) {
+      this.emitDiagnostics(managed);
+      return;
+    }
+
     if (connState === 'failed' || iceState === 'failed') {
+      if (!this.lanOnlyIce && this.allowRelayFallback) {
+        this.sendSignalToPeer(managed, managed.peerId, {
+          sessionId: managed.sessionId,
+          relay: { kind: 'relay-activate' },
+        });
+        this.activateRelayFallback(managed, false);
+        return;
+      }
       if (managed.phase !== 'failed') {
         this.setPeerPhase(managed, 'failed');
       } else {
@@ -629,13 +959,14 @@ export class WebRTCManager {
     const { pc, peerId } = managed;
 
     pc.onnegotiationneeded = () => {
-      this.triggerNegotiation(managed, false);
+      if (managed.suppressNegotiationNeeded) return;
+      void this.triggerNegotiation(managed, false);
     };
 
     pc.onsignalingstatechange = () => {
       this.emitDiagnostics(managed);
       if (pc.signalingState === 'stable' && managed.needsNegotiation && !managed.makingOffer) {
-        this.triggerNegotiation(managed, false);
+        void this.triggerNegotiation(managed, false);
       }
     };
 
@@ -647,6 +978,7 @@ export class WebRTCManager {
       ) {
         managed.bundledSent = true;
         this.sendSignalToPeer(managed, peerId, {
+          sessionId: managed.sessionId,
           bundledCandidates: managed.localCandidates,
         });
       }
@@ -664,7 +996,10 @@ export class WebRTCManager {
 
         managed.localCandidates.push(json);
         managed.diag.candidatesSent += 1;
-        this.sendSignalToPeer(managed, peerId, { candidate: json });
+        this.sendSignalToPeer(managed, peerId, {
+          sessionId: managed.sessionId,
+          candidate: json,
+        });
         this.emitDiagnostics(managed);
       }
     };
@@ -688,6 +1023,7 @@ export class WebRTCManager {
 
     pc.ontrack = (event) => {
       const stream = event.streams[0] || new MediaStream([event.track]);
+      this.cleanupRelayScreenReceiver(managed);
       managed.remoteStream = stream;
       this.callbacks.onRemoteStream(peerId, stream);
 
@@ -706,6 +1042,28 @@ export class WebRTCManager {
         }
       };
     };
+  }
+
+  private handleFileCancel(managed: ManagedPeer, id: string) {
+    managed.cancelledIds.add(id);
+    const queued = managed.outgoingQueue.find((q) => q.id === id);
+    if (queued) queued.cancelled = true;
+    if (managed.incomingCurrent && managed.incomingCurrent.id === id) {
+      this.callbacks.onTransferUpdate({
+        id: managed.incomingCurrent.id,
+        peerId: managed.peerId,
+        peerName: managed.peerName,
+        direction: 'incoming',
+        name: managed.incomingCurrent.name,
+        size: managed.incomingCurrent.size,
+        mimeType: managed.incomingCurrent.mimeType,
+        bytesTransferred: managed.incomingCurrent.bytesReceived,
+        speedBytesPerSec: 0,
+        status: 'cancelled',
+        startedAt: managed.incomingCurrent.startedAt,
+      });
+      managed.incomingCurrent = null;
+    }
   }
 
   private setupControlChannel(managed: ManagedPeer, channel: RTCDataChannel) {
@@ -734,25 +1092,7 @@ export class WebRTCManager {
             timestamp: Date.now(),
           });
         } else if (msg.type === 'file-cancel' && typeof msg.id === 'string') {
-          managed.cancelledIds.add(msg.id);
-          const queued = managed.outgoingQueue.find((q) => q.id === msg.id);
-          if (queued) queued.cancelled = true;
-          if (managed.incomingCurrent && managed.incomingCurrent.id === msg.id) {
-            this.callbacks.onTransferUpdate({
-              id: managed.incomingCurrent.id,
-              peerId: managed.peerId,
-              peerName: managed.peerName,
-              direction: 'incoming',
-              name: managed.incomingCurrent.name,
-              size: managed.incomingCurrent.size,
-              mimeType: managed.incomingCurrent.mimeType,
-              bytesTransferred: managed.incomingCurrent.bytesReceived,
-              speedBytesPerSec: 0,
-              status: 'cancelled',
-              startedAt: managed.incomingCurrent.startedAt,
-            });
-            managed.incomingCurrent = null;
-          }
+          this.handleFileCancel(managed, msg.id);
         }
       } catch {
         // Ignore invalid control payload
@@ -881,7 +1221,7 @@ export class WebRTCManager {
     managed.incomingCurrent = null;
   }
 
-  private async waitForFileChannelOpen(managed: ManagedPeer, timeoutMs = 4000): Promise<RTCDataChannel | null> {
+  private async waitForFileChannelOpen(managed: ManagedPeer, timeoutMs = 3500): Promise<RTCDataChannel | null> {
     const ch = managed.fileChannel;
     if (!ch) return null;
     if (ch.readyState === 'open') return ch;
@@ -925,7 +1265,7 @@ export class WebRTCManager {
     }
 
     if (!managed.isSendingFile) {
-      this.processOutgoingQueue(managed);
+      void this.processOutgoingQueue(managed);
     }
   }
 
@@ -937,14 +1277,30 @@ export class WebRTCManager {
     if (queued) queued.cancelled = true;
     if (managed.controlChannel && managed.controlChannel.readyState === 'open') {
       managed.controlChannel.send(JSON.stringify({ type: 'file-cancel', id: transferId }));
+    } else if (managed.relayFallbackActive) {
+      this.sendSignalToPeer(managed, managed.peerId, {
+        sessionId: managed.sessionId,
+        relay: { kind: 'file-cancel', id: transferId },
+      });
     }
   }
 
   sendSnippet(peerId: string, text: string) {
     const managed = this.peers.get(peerId);
-    if (!managed || !managed.controlChannel || managed.controlChannel.readyState !== 'open') return false;
+    if (!managed) return false;
     const id = `${Date.now()}-${Math.random().toString(36).slice(2, 8)}`;
-    managed.controlChannel.send(JSON.stringify({ type: 'snippet', id, text }));
+
+    if (managed.controlChannel && managed.controlChannel.readyState === 'open') {
+      managed.controlChannel.send(JSON.stringify({ type: 'snippet', id, text }));
+    } else if (managed.relayFallbackActive) {
+      this.sendSignalToPeer(managed, managed.peerId, {
+        sessionId: managed.sessionId,
+        relay: { kind: 'snippet', id, text },
+      });
+    } else {
+      return false;
+    }
+
     this.callbacks.onTextSnippet({
       id,
       peerId,
@@ -978,8 +1334,17 @@ export class WebRTCManager {
         continue;
       }
 
-      const ch = await this.waitForFileChannelOpen(managed, 4000);
-      if (!ch || ch.readyState !== 'open') {
+      const ch = managed.relayFallbackActive
+        ? managed.fileChannel?.readyState === 'open'
+          ? managed.fileChannel
+          : null
+        : await this.waitForFileChannelOpen(managed, 3500);
+
+      if (ch && ch.readyState === 'open') {
+        await this.sendFileOverDataChannel(managed, ch, item);
+      } else if (managed.relayFallbackActive) {
+        await this.sendFileOverRelay(managed, item);
+      } else {
         this.callbacks.onTransferUpdate({
           id: item.id,
           peerId: managed.peerId,
@@ -992,27 +1357,185 @@ export class WebRTCManager {
           speedBytesPerSec: 0,
           status: 'error',
           startedAt: Date.now(),
-          error: 'Data channel not open yet',
+          error: 'Data channel not open',
         });
-        continue;
+      }
+    }
+
+    managed.isSendingFile = false;
+  }
+
+  private async sendFileOverDataChannel(
+    managed: ManagedPeer,
+    ch: RTCDataChannel,
+    item: OutgoingQueueItem
+  ) {
+    const startedAt = Date.now();
+    let offset = 0;
+    let lastTickAt = performance.now();
+    let lastTickBytes = 0;
+    let speed = 0;
+
+    ch.send(
+      JSON.stringify({
+        type: 'file-meta',
+        id: item.id,
+        name: item.file.name,
+        size: item.file.size,
+        mimeType: item.file.type || 'application/octet-stream',
+      })
+    );
+
+    this.callbacks.onTransferUpdate({
+      id: item.id,
+      peerId: managed.peerId,
+      peerName: managed.peerName,
+      direction: 'outgoing',
+      name: item.file.name,
+      size: item.file.size,
+      mimeType: item.file.type || 'application/octet-stream',
+      bytesTransferred: 0,
+      speedBytesPerSec: 0,
+      status: 'transferring',
+      startedAt,
+    });
+
+    while (offset < item.file.size) {
+      if (item.cancelled || managed.cancelledIds.has(item.id) || ch.readyState !== 'open') {
+        break;
       }
 
-      const startedAt = Date.now();
-      let offset = 0;
-      let lastTickAt = performance.now();
-      let lastTickBytes = 0;
-      let speed = 0;
+      if (ch.bufferedAmount >= HIGH_WATER_MARK) {
+        await new Promise<void>((resolve) => {
+          const onLow = () => {
+            ch.removeEventListener('bufferedamountlow', onLow);
+            resolve();
+          };
+          ch.addEventListener('bufferedamountlow', onLow);
+          window.setTimeout(() => {
+            ch.removeEventListener('bufferedamountlow', onLow);
+            resolve();
+          }, 120);
+        });
+      }
 
-      ch.send(
-        JSON.stringify({
-          type: 'file-meta',
+      const slice = item.file.slice(offset, offset + CHUNK_SIZE);
+      const buf = await slice.arrayBuffer();
+      if (ch.readyState !== 'open') break;
+      ch.send(buf);
+      offset += buf.byteLength;
+
+      const now = performance.now();
+      const dt = (now - lastTickAt) / 1000;
+      if (dt >= 0.25 || offset >= item.file.size) {
+        speed = dt > 0 ? (offset - lastTickBytes) / dt : speed;
+        lastTickAt = now;
+        lastTickBytes = offset;
+        this.callbacks.onTransferUpdate({
           id: item.id,
+          peerId: managed.peerId,
+          peerName: managed.peerName,
+          direction: 'outgoing',
           name: item.file.name,
           size: item.file.size,
           mimeType: item.file.type || 'application/octet-stream',
-        })
-      );
+          bytesTransferred: offset,
+          speedBytesPerSec: speed,
+          status: 'transferring',
+          startedAt,
+        });
+      }
+    }
 
+    this.emitFileFinishState(managed, item, offset, startedAt);
+  }
+
+  private async sendFileOverRelay(managed: ManagedPeer, item: OutgoingQueueItem) {
+    const startedAt = Date.now();
+    let offset = 0;
+    let seq = 0;
+    let lastTickAt = performance.now();
+    let lastTickBytes = 0;
+    let speed = 0;
+
+    this.sendSignalToPeer(managed, managed.peerId, {
+      sessionId: managed.sessionId,
+      relay: {
+        kind: 'file-meta',
+        id: item.id,
+        name: item.file.name,
+        size: item.file.size,
+        mimeType: item.file.type || 'application/octet-stream',
+      },
+    });
+
+    this.callbacks.onTransferUpdate({
+      id: item.id,
+      peerId: managed.peerId,
+      peerName: managed.peerName,
+      direction: 'outgoing',
+      name: item.file.name,
+      size: item.file.size,
+      mimeType: item.file.type || 'application/octet-stream',
+      bytesTransferred: 0,
+      speedBytesPerSec: 0,
+      status: 'transferring',
+      startedAt,
+    });
+
+    while (offset < item.file.size) {
+      if (item.cancelled || managed.cancelledIds.has(item.id) || managed.phase === 'disconnected') {
+        break;
+      }
+
+      const slice = item.file.slice(offset, offset + RELAY_CHUNK_SIZE);
+      const buf = await slice.arrayBuffer();
+      this.sendSignalToPeer(managed, managed.peerId, {
+        sessionId: managed.sessionId,
+        relay: {
+          kind: 'file-chunk',
+          id: item.id,
+          seq: seq++,
+          dataB64: arrayBufferToBase64(buf),
+        },
+      });
+      offset += buf.byteLength;
+
+      const now = performance.now();
+      const dt = (now - lastTickAt) / 1000;
+      if (dt >= 0.2 || offset >= item.file.size) {
+        speed = dt > 0 ? (offset - lastTickBytes) / dt : speed;
+        lastTickAt = now;
+        lastTickBytes = offset;
+        this.callbacks.onTransferUpdate({
+          id: item.id,
+          peerId: managed.peerId,
+          peerName: managed.peerName,
+          direction: 'outgoing',
+          name: item.file.name,
+          size: item.file.size,
+          mimeType: item.file.type || 'application/octet-stream',
+          bytesTransferred: offset,
+          speedBytesPerSec: speed,
+          status: 'transferring',
+          startedAt,
+        });
+      }
+
+      // Gentle pacing so signaling WebSocket stays responsive
+      await new Promise((r) => window.setTimeout(r, 14));
+    }
+
+    this.emitFileFinishState(managed, item, offset, startedAt);
+  }
+
+  private emitFileFinishState(
+    managed: ManagedPeer,
+    item: OutgoingQueueItem,
+    offset: number,
+    startedAt: number
+  ) {
+    if (item.cancelled || managed.cancelledIds.has(item.id)) {
       this.callbacks.onTransferUpdate({
         id: item.id,
         peerId: managed.peerId,
@@ -1021,108 +1544,43 @@ export class WebRTCManager {
         name: item.file.name,
         size: item.file.size,
         mimeType: item.file.type || 'application/octet-stream',
-        bytesTransferred: 0,
+        bytesTransferred: offset,
         speedBytesPerSec: 0,
-        status: 'transferring',
+        status: 'cancelled',
         startedAt,
       });
-
-      while (offset < item.file.size) {
-        if (item.cancelled || managed.cancelledIds.has(item.id) || ch.readyState !== 'open') {
-          break;
-        }
-
-        if (ch.bufferedAmount >= HIGH_WATER_MARK) {
-          await new Promise<void>((resolve) => {
-            const onLow = () => {
-              ch.removeEventListener('bufferedamountlow', onLow);
-              resolve();
-            };
-            ch.addEventListener('bufferedamountlow', onLow);
-            window.setTimeout(() => {
-              ch.removeEventListener('bufferedamountlow', onLow);
-              resolve();
-            }, 120);
-          });
-        }
-
-        const slice = item.file.slice(offset, offset + CHUNK_SIZE);
-        const buf = await slice.arrayBuffer();
-        if (ch.readyState !== 'open') break;
-        ch.send(buf);
-        offset += buf.byteLength;
-
-        const now = performance.now();
-        const dt = (now - lastTickAt) / 1000;
-        if (dt >= 0.25 || offset >= item.file.size) {
-          speed = dt > 0 ? (offset - lastTickBytes) / dt : speed;
-          lastTickAt = now;
-          lastTickBytes = offset;
-          this.callbacks.onTransferUpdate({
-            id: item.id,
-            peerId: managed.peerId,
-            peerName: managed.peerName,
-            direction: 'outgoing',
-            name: item.file.name,
-            size: item.file.size,
-            mimeType: item.file.type || 'application/octet-stream',
-            bytesTransferred: offset,
-            speedBytesPerSec: speed,
-            status: 'transferring',
-            startedAt,
-          });
-        }
-      }
-
-      if (item.cancelled || managed.cancelledIds.has(item.id)) {
-        this.callbacks.onTransferUpdate({
-          id: item.id,
-          peerId: managed.peerId,
-          peerName: managed.peerName,
-          direction: 'outgoing',
-          name: item.file.name,
-          size: item.file.size,
-          mimeType: item.file.type || 'application/octet-stream',
-          bytesTransferred: offset,
-          speedBytesPerSec: 0,
-          status: 'cancelled',
-          startedAt,
-        });
-      } else if (offset >= item.file.size) {
-        const elapsed = Math.max((Date.now() - startedAt) / 1000, 0.05);
-        this.callbacks.onTransferUpdate({
-          id: item.id,
-          peerId: managed.peerId,
-          peerName: managed.peerName,
-          direction: 'outgoing',
-          name: item.file.name,
-          size: item.file.size,
-          mimeType: item.file.type || 'application/octet-stream',
-          bytesTransferred: item.file.size,
-          speedBytesPerSec: item.file.size / elapsed,
-          status: 'completed',
-          startedAt,
-          completedAt: Date.now(),
-        });
-      } else {
-        this.callbacks.onTransferUpdate({
-          id: item.id,
-          peerId: managed.peerId,
-          peerName: managed.peerName,
-          direction: 'outgoing',
-          name: item.file.name,
-          size: item.file.size,
-          mimeType: item.file.type || 'application/octet-stream',
-          bytesTransferred: offset,
-          speedBytesPerSec: 0,
-          status: 'error',
-          startedAt,
-          error: 'Connection interrupted',
-        });
-      }
+    } else if (offset >= item.file.size) {
+      const elapsed = Math.max((Date.now() - startedAt) / 1000, 0.05);
+      this.callbacks.onTransferUpdate({
+        id: item.id,
+        peerId: managed.peerId,
+        peerName: managed.peerName,
+        direction: 'outgoing',
+        name: item.file.name,
+        size: item.file.size,
+        mimeType: item.file.type || 'application/octet-stream',
+        bytesTransferred: item.file.size,
+        speedBytesPerSec: item.file.size / elapsed,
+        status: 'completed',
+        startedAt,
+        completedAt: Date.now(),
+      });
+    } else {
+      this.callbacks.onTransferUpdate({
+        id: item.id,
+        peerId: managed.peerId,
+        peerName: managed.peerName,
+        direction: 'outgoing',
+        name: item.file.name,
+        size: item.file.size,
+        mimeType: item.file.type || 'application/octet-stream',
+        bytesTransferred: offset,
+        speedBytesPerSec: 0,
+        status: 'error',
+        startedAt,
+        error: 'Connection interrupted',
+      });
     }
-
-    managed.isSendingFile = false;
   }
 
   setScreenQualityPreset(preset: ScreenQualityPreset) {
@@ -1151,6 +1609,11 @@ export class WebRTCManager {
         }
         if (managed.controlChannel && managed.controlChannel.readyState === 'open') {
           managed.controlChannel.send(JSON.stringify({ type: 'screen-stopped' }));
+        } else if (managed.relayFallbackActive) {
+          this.sendSignalToPeer(managed, managed.peerId, {
+            sessionId: managed.sessionId,
+            relay: { kind: 'screen-stopped' },
+          });
         }
         continue;
       }
@@ -1166,6 +1629,8 @@ export class WebRTCManager {
         }
       }
     }
+
+    this.ensureRelayScreenCaptureRunning();
   }
 
   private async applySenderPreset(sender: RTCRtpSender, kind: string) {
@@ -1197,7 +1662,7 @@ export class WebRTCManager {
   // Zero-Server Manual QR / Pairing Code SDP Handshake
   async createManualOffer(): Promise<{ peerId: string; token: string }> {
     const manualPeerId = `manual-${Math.random().toString(36).slice(2, 8)}`;
-    const managed = this.createManagedPeer(manualPeerId, 'Direct Paired Device', true, true);
+    const managed = this.createManagedPeer(manualPeerId, 'Direct Paired Device', manualPeerId, true, true);
     managed.polite = false;
     managed.diag.polite = false;
 
@@ -1241,7 +1706,7 @@ export class WebRTCManager {
     const remotePeerId = parsed.peerId || `manual-${Math.random().toString(36).slice(2, 8)}`;
     const remoteName = parsed.name || 'Direct Paired Device';
 
-    const managed = this.createManagedPeer(remotePeerId, remoteName, false, true);
+    const managed = this.createManagedPeer(remotePeerId, remoteName, remotePeerId, false, true);
     managed.polite = true;
     managed.diag.polite = true;
 
@@ -1443,6 +1908,7 @@ export class WebRTCManager {
     if (!managed) return;
     this.clearTimers(managed);
     this.stopStatsLoop(managed);
+    this.cleanupRelayScreenReceiver(managed);
     try {
       managed.controlChannel?.close();
       managed.fileChannel?.close();
@@ -1451,11 +1917,13 @@ export class WebRTCManager {
       // Ignore
     }
     this.peers.delete(peerId);
+    this.ensureRelayScreenCaptureRunning();
     this.callbacks.onRemoteStream(peerId, null);
     this.callbacks.onPhaseChange(peerId, 'disconnected');
   }
 
   destroyAll() {
+    this.stopRelayScreenCapture();
     for (const peerId of Array.from(this.peers.keys())) {
       this.closePeer(peerId);
     }

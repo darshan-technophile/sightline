@@ -23,6 +23,9 @@ const PUBLIC_MQTT_BROKERS = [
 
 function sanitizeSignalPayload(payload: SignalPayload): SignalPayload {
   const clean: SignalPayload = {};
+  if (payload.sessionId) {
+    clean.sessionId = payload.sessionId;
+  }
   if (payload.sdp) {
     clean.sdp = {
       type: payload.sdp.type,
@@ -47,6 +50,7 @@ function sanitizeSignalPayload(payload: SignalPayload): SignalPayload {
   }
   if (payload.requestRestart) clean.requestRestart = true;
   if (payload.enableTurn) clean.enableTurn = true;
+  if (payload.relay) clean.relay = payload.relay;
   if (payload.hangup) clean.hangup = true;
   return clean;
 }

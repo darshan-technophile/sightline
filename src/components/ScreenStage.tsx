@@ -124,7 +124,7 @@ export function ScreenStage({
       : iceStats?.candidateType === 'srflx'
         ? 'NAT Traversal (srflx)'
         : iceStats?.candidateType === 'relay'
-          ? 'Relayed'
+          ? 'Relay Fallback'
           : 'P2P Link';
 
   const resolutionLabel =

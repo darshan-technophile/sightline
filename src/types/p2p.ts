@@ -53,6 +53,7 @@ export interface PeerDiagnostics {
   relayCandidates: number;
   iceRestarted: boolean;
   turnFallbackActive: boolean;
+  relayFallbackActive: boolean;
   controlChannelState: RTCDataChannelState | 'none';
   fileChannelState: RTCDataChannelState | 'none';
   lastError?: string;
@@ -95,12 +96,35 @@ export interface TextSnippetItem {
 
 export type ScreenQualityPreset = 'crisp' | 'smooth' | 'compact';
 
+export interface RelayPayload {
+  kind:
+    | 'relay-activate'
+    | 'relay-ack'
+    | 'snippet'
+    | 'file-meta'
+    | 'file-chunk'
+    | 'file-ack'
+    | 'file-cancel'
+    | 'screen-frame'
+    | 'screen-stopped';
+  id?: string;
+  text?: string;
+  name?: string;
+  size?: number;
+  mimeType?: string;
+  seq?: number;
+  dataB64?: string;
+  dataUrl?: string;
+}
+
 export interface SignalPayload {
+  sessionId?: string;
   sdp?: RTCSessionDescriptionInit;
   candidate?: RTCIceCandidateInit;
   bundledCandidates?: RTCIceCandidateInit[];
   requestRestart?: boolean;
   enableTurn?: boolean;
+  relay?: RelayPayload;
   hangup?: boolean;
 }
 
